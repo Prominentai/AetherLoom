@@ -107,7 +107,9 @@ class StandardAdapter:
             except ValueError:data = None
             task_id = accepted_model_task_id(data)
             if task_id:
-                return dict(code=0, data=dict(taskId=task_id, taskStatus=str(data.get('status') or 'QUEUED').upper()))
+                nested = data.get('data')
+                status = data.get('status') or (nested.get('taskStatus') if isinstance(nested, dict) else None)
+                return dict(code=0, data=dict(taskId=task_id, taskStatus=call_rh.normalize_task_status(status or 'QUEUED')))
             error = classify_model_error(data, response.status_code, key)
             if error:
                 if error['kind'] == 'busy':

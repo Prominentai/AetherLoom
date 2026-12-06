@@ -261,10 +261,11 @@ class NovelAIPromptEdit(CompletionTextEdit):
         super().focusOutEvent(event)
 
     def _show_popup(self):
-        if not self._can_suggest() or self._get_prefix_before_cursor() == self._dismissed_prefix:
+        prefix = self._get_prefix_before_cursor()
+        if not self._can_suggest() or not prefix.strip() or prefix == self._dismissed_prefix:
             self._hide_popup()
             return
-        self._popup.set_suggestions(self._local_tags, self._online_tags, self._get_prefix_before_cursor(),
+        self._popup.set_suggestions(self._local_tags, self._online_tags, prefix,
                                    getattr(self.window(), '_theme_mode', 'dark'),
                                    online_state=self._suggestion_state, local_state=self._local_state)
         self._popup.ensurePolished()

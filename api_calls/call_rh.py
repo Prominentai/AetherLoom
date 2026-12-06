@@ -24,11 +24,18 @@ def accepted_task_id(payload):
     if not isinstance(payload, dict):
         return None
     data = payload.get('data')
-    values = [data.get('taskId') if isinstance(data, dict) else None, payload.get('taskId')]
+    values = [data.get(name) for name in ('taskId', 'task_id')] if isinstance(data, dict) else []
+    values.extend(payload.get(name) for name in ('taskId', 'task_id'))
     for value in values:
         if isinstance(value, (str, int)) and not isinstance(value, bool) and str(value).strip():
             return str(value).strip()
     return None
+
+
+def normalize_task_status(value) -> str:
+    """Map official App/model spellings to the shared lifecycle states."""
+    status = str(value or '').strip().upper()
+    return {'CREATE': 'QUEUED', 'CANCEL': 'CANCELED', 'CANCELLED': 'CANCELED'}.get(status, status)
 
 
 def submission_response_kind(payload):
@@ -154,7 +161,7 @@ def validate_response(payload: Any, operation: str = 'RunningHub request', *,
     """Validate the response envelope without changing its data shape.
 
     Website list/detail endpoints may omit code; pass require_code=False there.
-    Task APIs require code=0. Numeric strings are accepted for compatibility.
+    Legacy envelopes require code=0. Numeric strings are accepted for compatibility.
     """
     if not isinstance(payload, dict):
         raise RunningHubResponseError(f"{operation} returned invalid JSON: expected an object")
@@ -174,18 +181,40 @@ def validate_response(payload: Any, operation: str = 'RunningHub request', *,
     return payload
 
 
+def _auth_headers(api_key: str, *, json_body: bool = True) -> Dict[str, str]:
+    """Current RH endpoints require Bearer auth, including legacy task routes.
+
+    Keep the documented body/query key fields for older deployments as well.
+    Multipart uploads must let requests provide their own boundary header.
+    """
+    if not isinstance(api_key, str) or not api_key.strip() or '\r' in api_key or '\n' in api_key:
+        raise ValueError('RunningHub requires a valid API key')
+    headers = {'Authorization': 'Bearer ' + api_key}
+    if json_body:
+        headers['Content-Type'] = 'application/json'
+    return headers
+
+
 def _request_json(method: str, url: str, operation: str, *, preserve_task_id=False, **kwargs) -> Dict[str, Any]:
     """Do not copy request URLs, credentials, or response bodies into exceptions."""
     try:
         request = requests.get if method == 'GET' else requests.post
+        # A redirected paid POST must not be replayed, and query-string keys
+        # must never follow a redirect to another site.
+        kwargs.setdefault('allow_redirects', False)
         response = request(url, **kwargs)
         if preserve_task_id:
             try:
                 payload = response.json()
             except (ValueError, TypeError):
                 payload = None
-            if isinstance(payload, dict) and (accepted_task_id(payload) or 'code' in payload):
+            if isinstance(payload, dict) and (accepted_task_id(payload) or (
+                    (200 <= response.status_code < 300 or
+                     400 <= response.status_code < 500 and response.status_code not in {401, 403, 408})
+                    and ('code' in payload or 'errorCode' in payload))):
                 return payload
+        if 300 <= response.status_code < 400:
+            raise requests.HTTPError(response=response)
         response.raise_for_status()
     except requests.HTTPError as exc:
         status = getattr(exc.response, 'status_code', None)
@@ -207,40 +236,71 @@ def _request_json(method: str, url: str, operation: str, *, preserve_task_id=Fal
 def _post_task(endpoint: str, api_key: str, payload: Dict[str, Any], *,
                base_url: str, timeout: int, operation: str, validate: bool = True) -> Dict[str, Any]:
     url = f"{_api_root(base_url)}/{endpoint}"
-    headers = {'Host': urlsplit(url).netloc, 'Content-Type': 'application/json'}
+    headers = dict(_auth_headers(api_key), Host=urlsplit(url).netloc)
     result = _request_json('POST', url, operation, preserve_task_id=endpoint == 'ai-app/run',
                            headers=headers, json=payload, timeout=timeout)
     return validate_response(result, operation, api_key=api_key) if validate else result
 
 
+def app_request_description(webapp_id, node_info_list, *, base_url=DEFAULT_BASE_URL):
+    """The site's V2 code generator uses the actual App ID, not its API SKU ID."""
+    identity = str(webapp_id).strip()
+    if not re.fullmatch(r'[0-9]{1,32}', identity):
+        raise ValueError('RunningHub requires a numeric application ID')
+    return dict(endpoint=site_base_url(base_url) + '/openapi/v2/run/ai-app/' + identity,
+                body={'nodeInfoList': node_info_list})
+
+
 def run_task(webapp_id: int, api_key: str, node_info_list: List[Dict[str, Any]], *,
              base_url: str = DEFAULT_BASE_URL, timeout: int = 30) -> Dict[str, Any]:
-    """Submit a task; leave business codes (including 415/421) to caller retries."""
-    return _post_task('ai-app/run', api_key,
-                      {'webappId': webapp_id, 'apiKey': api_key, 'nodeInfoList': node_info_list},
-                      base_url=base_url, timeout=timeout, operation='Submit task', validate=False)
+    """Submit V2 once and adapt its response to the shared App task lifecycle.
+
+    Never fall back to another creation route after an ambiguous response.
+    Query/download compatibility is independent of task submission.
+    """
+    request = app_request_description(webapp_id, node_info_list, base_url=base_url)
+    result = _request_json('POST', request['endpoint'], 'Submit task V2', preserve_task_id=True,
+                           headers=_auth_headers(api_key), json=request['body'], timeout=timeout)
+    task_id = accepted_task_id(result)
+    if task_id:
+        data = result.get('data')
+        data = dict(data) if isinstance(data, dict) else {}
+        data.update(taskId=task_id,
+                    taskStatus=normalize_task_status(result.get('status') or data.get('taskStatus')) or 'QUEUED')
+        return dict(result, code=0, data=data)
+    # V2 errorCode uses the same documented business codes. Preserve unknown
+    # values so the queue cannot turn an uncertain POST into another request.
+    code = result.get('errorCode') or result.get('code')
+    return dict(result, code=code,
+                msg=_safe_message(result.get('errorMessage') or result.get('msg') or result.get('message') or '', api_key))
 
 
 def upload_file(file_path: str, api_key: Optional[str] = None, *,
                 base_url: str = DEFAULT_BASE_URL, timeout: int = 60) -> Dict[str, Any]:
-    """Upload a local resource; return only a successful response with a token."""
+    """Upload media; preserve App file tokens and standard-model URLs separately."""
     if not api_key:
         raise ValueError('Upload file requires an API key')
     url = site_base_url(base_url) + '/openapi/v2/media/upload/binary'
-    headers = {'Authorization': 'Bearer ' + api_key}
+    headers = _auth_headers(api_key, json_body=False)
     mime_type = mimetypes.guess_type(file_path)[0] or 'application/octet-stream'
     with open(file_path, 'rb') as source:
         files = {'file': (os.path.basename(file_path), source, mime_type)}
         result = _request_json('POST', url, 'Upload file', headers=headers, files=files, timeout=timeout)
     # Official CN/EN upload examples differ: code 0/200 and fileName/filename.
-    # Normalize only this endpoint; task submission still requires code 0.
+    # Normalize only this endpoint; other legacy envelopes still require code 0.
     if str(result.get('code')) not in {'0', '200'}:
         validate_response(result, 'Upload file', api_key=api_key)
     data = result.get('data')
     token = (data.get('fileName') or data.get('filename')) if isinstance(data, dict) else None
-    if not isinstance(token, str) or not token.strip():
-        raise RunningHubResponseError('Upload file returned an invalid response: missing data.fileName')
-    return dict(result, code=0, data=dict(data, fileName=token))
+    download_url = data.get('download_url') if isinstance(data, dict) else None
+    has_token = isinstance(token, str) and bool(token.strip())
+    has_url = isinstance(download_url, str) and bool(download_url.strip())
+    if not (has_token or has_url):
+        raise RunningHubResponseError('Upload file returned an invalid response: missing data.fileName/download_url')
+    normalized = dict(data)
+    if has_token:
+        normalized['fileName'] = token
+    return dict(result, code=0, data=normalized)
 
 
 def list_public_models(api_key: str, resource_type: str, *, resource_name: str = '',
@@ -269,7 +329,7 @@ def list_public_models(api_key: str, resource_type: str, *, resource_name: str =
             raise ValueError('tags must contain numeric tag IDs')
         payload['tags'] = list(dict.fromkeys(tags))
     result = _request_json('POST', site_base_url(base_url) + '/openapi/v2/resource/list',
-        'List public models', headers={'Authorization': 'Bearer ' + api_key, 'Content-Type': 'application/json'},
+        'List public models', headers=_auth_headers(api_key),
         json=payload, timeout=timeout)
     validate_response(result, 'List public models', api_key=api_key)
     data = result.get('data')
@@ -294,7 +354,7 @@ def get_account_status(api_key: str, *, base_url: str = DEFAULT_BASE_URL,
     if not api_key:
         raise ValueError('Account query requires an API key')
     result = _request_json('POST', site_base_url(base_url) + '/uc/openapi/accountStatus',
-        'Query account', headers={'Authorization': 'Bearer ' + api_key, 'Content-Type': 'application/json'},
+        'Query account', headers=_auth_headers(api_key),
         json={'apikey': api_key}, timeout=timeout)
     validate_response(result, 'Query account', api_key=api_key)
     data = result.get('data')
@@ -309,22 +369,21 @@ def query_task(api_key: str, task_id: str, *, base_url: str = DEFAULT_BASE_URL,
     """Query V2 once; task failure is data, request failure is an exception."""
     operation = 'Query task V2'
     result = _request_json('POST', site_base_url(base_url) + '/openapi/v2/query', operation,
-                           headers={'Authorization': 'Bearer ' + api_key, 'Content-Type': 'application/json'},
+                           headers=_auth_headers(api_key),
                            json={'taskId': str(task_id)}, timeout=timeout)
     if 'code' in result:
         validate_response(result, operation, api_key=api_key)
-    status = str(result.get('status') or '').strip().upper()
-    if status == 'CANCELLED':
-        status = 'CANCELED'
+    status = normalize_task_status(result.get('status'))
     code = result.get('errorCode')
     request_errors = {'401', '403', '429', '802', '806', '811', '1002', '1003', '1004', '1014'} | {str(c) for c in range(500,600)}
     if str(code or '') not in {'', '0'} and (status not in {'FAILED', 'CANCELED'} or str(code) in request_errors):
         raise RunningHubAPIError(operation, str(code), _safe_message(result.get('errorMessage') or 'Query rejected', api_key))
     if status not in {'QUEUED', 'RUNNING', 'SUCCESS', 'FAILED', 'CANCELED'}:
         raise RunningHubResponseError('Query task V2 returned an unknown task status')
-    identity = result.get('taskId')
-    if identity is not None and str(identity) != str(task_id):
-        raise RunningHubResponseError('Query task V2 returned a mismatched taskId')
+    for name in ('taskId', 'task_id'):
+        identity = result.get(name)
+        if identity is not None and str(identity) != str(task_id):
+            raise RunningHubResponseError('Query task V2 returned a mismatched taskId')
     return dict(taskId=str(task_id), status=status, results=result.get('results'),
                 errorCode=_safe_message(code or '', api_key),
                 errorMessage=_safe_message(result.get('errorMessage') or '', api_key),
@@ -355,8 +414,12 @@ def _output_records(result):
     for value in values:
         if not isinstance(value, dict):
             raise RunningHubResponseError('Query task V2 returned an invalid output record')
-        record = {key: value[key] for key in ('nodeId', 'fileSize', 'sha256', 'text') if key in value}
-        record.update(fileUrl=value.get('url'), fileType=value.get('outputType'))
+        record = {key: value[key] for key in ('nodeId', 'fileSize', 'sha256') if key in value}
+        for name in ('text', 'content', 'output'):
+            if isinstance(value.get(name), str):
+                record['text'] = value[name]
+                break
+        record.update(fileUrl=value.get('url') or value.get('outputUrl'), fileType=value.get('outputType'))
         records.append(record)
     return records
 
@@ -389,8 +452,7 @@ def _legacy_query(endpoint, api_key, task_id, base_url, timeout, primary_error):
     origin = site_base_url(base_url)
     try:
         result = _request_json('POST', origin + '/task/openapi/' + endpoint, operation,
-            headers={'Host': urlsplit(origin).netloc, 'Authorization': 'Bearer ' + api_key,
-                     'Content-Type': 'application/json'},
+            headers=dict(_auth_headers(api_key), Host=urlsplit(origin).netloc),
             json={'apiKey': api_key, 'taskId': str(task_id)}, timeout=timeout)
         validate_response(result, operation, api_key=api_key)
         identity = accepted_task_id(result)
@@ -398,8 +460,7 @@ def _legacy_query(endpoint, api_key, task_id, base_url, timeout, primary_error):
             raise RunningHubResponseError(operation + ' returned a mismatched taskId')
         if endpoint == 'status':
             value = result.get('data')
-            status = value.strip().upper() if isinstance(value, str) else ''
-            if status == 'CANCELLED':status = 'CANCELED'
+            status = normalize_task_status(value) if isinstance(value, str) else ''
             if status not in {'QUEUED', 'RUNNING', 'SUCCESS', 'FAILED', 'CANCELED'}:
                 raise RunningHubResponseError(operation + ' returned an unknown task status')
             result = dict(code=0, data=status,
@@ -429,7 +490,7 @@ def get_nodeinfo(webapp_id: str, api_key: str, *, base_url: str = DEFAULT_BASE_U
     """Return UTF-8 node-list JSON bytes, distinguishing errors from a valid []."""
     origin = site_base_url(base_url)
     result = _request_json('GET', origin + '/api/webapp/apiCallDemo', 'Get application nodes',
-                           headers={'Host': urlsplit(origin).netloc},
+                           headers=dict(_auth_headers(api_key, json_body=False), Host=urlsplit(origin).netloc),
                            params={'apiKey': api_key, 'webappId': webapp_id}, timeout=timeout)
     validate_response(result, 'Get application nodes', api_key=api_key)
     data = result.get('data')
@@ -451,6 +512,6 @@ def account_status(api_key: str, *, base_url: str = DEFAULT_BASE_URL,
                    timeout: int = 15) -> Dict[str, Any]:
     origin = site_base_url(base_url)
     result = _request_json('POST', origin + '/uc/openapi/accountStatus', 'Query account',
-                           headers={'Host': urlsplit(origin).netloc, 'Content-Type': 'application/json'},
+                           headers=dict(_auth_headers(api_key), Host=urlsplit(origin).netloc),
                            json={'apikey': api_key}, timeout=timeout)
     return validate_response(result, 'Query account', api_key=api_key)

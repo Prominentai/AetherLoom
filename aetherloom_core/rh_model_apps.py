@@ -100,7 +100,38 @@ def catalog(root=None):
     return catalog_document(root)['models']
 
 
-def fetch_catalog():
+def _catalog_update(entries, previous=None):
+    """Isolate bad upstream definitions without weakening individual validation."""
+    if not isinstance(entries, list) or not 1 <= len(entries) <= 5000:
+        raise ValueError('模型目录为空或结构不受支持')
+    prior = {}
+    for entry in (previous or {}).get('models', []):
+        try:
+            validate_catalog([entry])
+        except (ValueError, TypeError, KeyError, OverflowError):
+            continue
+        prior[entry['endpoint']] = entry
+    models, warnings, accepted = [], [], 0
+    for index, entry in enumerate(entries, 1):
+        endpoint = entry.get('endpoint') if isinstance(entry, dict) else None
+        identity = endpoint if isinstance(endpoint, str) else ''
+        try:
+            validate_catalog([entry])
+        except (ValueError, TypeError, KeyError, OverflowError) as error:
+            retained = identity in prior
+            if retained:
+                models.append(copy.deepcopy(prior[identity]))
+            warnings.append(dict(endpoint=identity[:256] or f'目录项 {index}',
+                                 reason=str(error)[:256], retained_previous=retained))
+        else:
+            models.append(entry)
+            accepted += 1
+    if not accepted:
+        raise ValueError('上游目录没有可用的新定义，保留现有目录')
+    return validate_catalog(models), warnings
+
+
+def fetch_catalog(previous=None):
     """Download only declarative JSON from the fixed upstream; never import code."""
     import requests
     deadline = time.monotonic() + 45
@@ -114,10 +145,12 @@ def fetch_catalog():
             if len(raw) > CATALOG_MAX_BYTES:raise ValueError('模型目录文件过大')
             if time.monotonic() > deadline:raise TimeoutError('模型目录下载超时')
     def invalid_constant(value):raise ValueError('模型目录包含无效数值')
-    entries = validate_catalog(json.loads(raw.decode('utf-8-sig'), parse_constant=invalid_constant))
+    entries = json.loads(raw.decode('utf-8-sig'), parse_constant=invalid_constant)
+    models, warnings = _catalog_update(entries, catalog_document() if previous is None else previous)
     return {'version': 1, 'source': CATALOG_SOURCE, 'license': 'Apache-2.0',
             'fetched_at': datetime.now(timezone.utc).isoformat(),
-            'sha256': hashlib.sha256(raw).hexdigest(), 'models': entries}
+            'sha256': hashlib.sha256(raw).hexdigest(), 'models': models,
+            'source_model_count': len(entries), 'validation_warnings': warnings}
 
 
 def save_catalog(root, data):

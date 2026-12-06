@@ -140,11 +140,21 @@ class AddStandardModelApplication(_AddApplicationDialog):
         data = self.catalog_data
         stamp = ('最近获取：' + _local_time(data['fetched_at'])) if data.get('fetched_at') else ('本地目录更新：' + str(data.get('bundled_at') or '未记录'))
         origin = 'GitHub 缓存目录' if data.get('fetched_at') else '内置目录'
-        self.catalog_info.setText(f'来源：RH 官方插件 · {origin} · {len(data["models"])} 个模型\n{stamp}')
+        issues = data.get('validation_warnings')
+        issues = [item for item in issues if isinstance(item, dict)] if isinstance(issues, list) else []
+        notice = ''
+        if issues:
+            retained = sum(item.get('retained_previous') is True for item in issues)
+            notice = f'\n上游无效定义：跳过 {len(issues) - retained} 项，沿用旧版 {retained} 项；详情见提示。'
+        self.catalog_info.setTextFormat(QtCore.Qt.PlainText)
+        self.catalog_info.setText(f'来源：RH 官方插件 · {origin} · {len(data["models"])} 个模型\n{stamp}{notice}')
+        details = [str(item.get('endpoint', '')) + '：' + str(item.get('reason', ''))
+                   + ('（沿用旧版）' if item.get('retained_previous') else '（已跳过）') for item in issues[:50]]
+        self.catalog_info.setToolTip(models.CATALOG_SOURCE + ('\n' + '\n'.join(details) if details else ''))
 
     def fetch(self):
         if self.future:return
-        self.future = _reads.submit(models.fetch_catalog)
+        self.future = _reads.submit(models.fetch_catalog, self.catalog_data)
         self.read.setEnabled(False);self.status.setText('正在从 GitHub 获取最新表单目录…');self.timer.start()
 
     def finish_fetch(self):

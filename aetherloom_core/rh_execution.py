@@ -257,10 +257,7 @@ class RhExecutionService(QtCore.QObject):
                         webapp_id=record['webapp_id'], app_name=record.get('app_name', ''),
                         request=public, decode_settings=public['decode_settings'],
                         origin=copy.deepcopy(record.get('origin') or {}),
-                        post=dict(endpoint=normalize_base_url(public.get('base_url')) + '/task/openapi/ai-app/run',
-                                  phase='legacy_unknown' if legacy else 'pending', attempt=0,
-                                  body=None if legacy else dict(webappId=record['webapp_id'],
-                                                               nodeInfoList=copy.deepcopy(public.get('nodes') or []))))
+                        post=dict(phase='legacy_unknown' if legacy else 'pending', attempt=0, body=None))
         document.update(self._document_state(record))
         if snapshot.get('backend') in ('rh_standard', 'rh_llm'):
             from .rh_model_runtime import llm_base, endpoint_path
@@ -268,6 +265,12 @@ class RhExecutionService(QtCore.QObject):
             document['post'].update(body=None, endpoint=(llm_base(snapshot['base_url']) + '/chat/completions'
                 if snapshot['backend'] == 'rh_llm' else normalize_base_url(snapshot['base_url'])
                 + endpoint_path(snapshot['model_definition']['endpoint'])))
+        elif legacy:
+            document['post']['endpoint'] = normalize_base_url(public.get('base_url')) + '/task/openapi/ai-app/run'
+        else:
+            from api_calls.call_rh import app_request_description
+            document['post'].update(app_request_description(record['webapp_id'],
+                copy.deepcopy(public.get('nodes') or []), base_url=public.get('base_url')))
         self.documents.put('applications', run_id, document,
                            private_password=(snapshot.get('decode_settings') or {}).get('password') or None)
 
@@ -572,7 +575,7 @@ class RhExecutionService(QtCore.QObject):
         submission_response = None
         try:
             from api_calls.call_rh import (accepted_task_id, submission_response_kind,
-                validate_response, RunningHubResponseError, RunningHubAPIError)
+                app_request_description, normalize_task_status, validate_response, RunningHubResponseError, RunningHubAPIError)
             lease = self.temporary.retain([self.temporary.directory('app-' + run_id)])
             with self._condition:self._input_leases.setdefault(run_id,set()).update(lease)
             api_keys = normalize_api_keys(snapshot.get('api_keys')) or normalize_api_keys(snapshot.get('api_key'))
@@ -683,13 +686,14 @@ class RhExecutionService(QtCore.QObject):
                     # create a paid task. Keys/passwords remain private refs.
                     post_count += 1
                     post_document = dict(
-                        endpoint=snapshot['base_url'] + '/task/openapi/ai-app/run',
                         phase='submitting', attempt=post_count,
-                        body=dict(webappId=snapshot['webapp_id'], nodeInfoList=copy.deepcopy(nodes)),
                         credential_ref=dict(site=snapshot['base_url'], key_id=api_key_id(key)))
                     if snapshot.get('backend') == 'rh_standard':
                         from .rh_model_runtime import request_description
                         post_document.update(request_description(snapshot, nodes))
+                    else:
+                        post_document.update(app_request_description(snapshot['webapp_id'],
+                            copy.deepcopy(nodes), base_url=snapshot['base_url']))
                     self.documents.patch('applications', run_id, {'post': post_document})
                     self.documents.flush('applications', run_id)
                     try:
@@ -779,8 +783,8 @@ class RhExecutionService(QtCore.QObject):
                 task_document=self.documents.reference('applications', run_id))
             response_data = response.get('data') if isinstance(response, dict) else None
             self.lifecycle.register_progress_source(task_id, response)
-            returned_status = str(response_data.get('taskStatus') or '').upper() if isinstance(response_data, dict) else ''
-            returned_status = 'CANCELED' if returned_status == 'CANCELLED' else returned_status
+            returned_status = normalize_task_status(
+                response_data.get('taskStatus') if isinstance(response_data, dict) else None)
             if returned_status == 'SUCCESS':
                 context.update(cloud_success=True, status='DOWNLOADING', started=True)
             # Acceptance is authoritative even if updating the large task

@@ -218,6 +218,25 @@ class _CharacterSummaryButton(QtWidgets.QPushButton):
             painter.drawPrimitive(QtWidgets.QStyle.PE_FrameFocusRect, option)
 
 
+class _CharacterPromptTabBar(QtWidgets.QTabBar):
+    """Leave wheel scrolling to the surrounding panel, without changing prompts."""
+
+    def wheelEvent(self, event):
+        event.ignore()
+        parent = self.parentWidget()
+        while parent is not None:
+            if isinstance(parent, QtWidgets.QAbstractScrollArea):
+                viewport = parent.viewport()
+                forwarded = QtGui.QWheelEvent(
+                    QtCore.QPointF(viewport.mapFromGlobal(event.globalPos())), event.globalPosF(),
+                    event.pixelDelta(), event.angleDelta(), event.buttons(), event.modifiers(),
+                    event.phase(), event.inverted(), event.source())
+                QtWidgets.QApplication.sendEvent(viewport, forwarded)
+                event.setAccepted(forwarded.isAccepted())
+                return
+            parent = parent.parentWidget()
+
+
 class _CharacterCard(QtWidgets.QFrame):
     changed = QtCore.pyqtSignal()
     remove_requested = QtCore.pyqtSignal(object)
@@ -300,6 +319,7 @@ class _CharacterCard(QtWidgets.QFrame):
         self.negative.setAccessibleName('角色不期望内容')
         self.negative.setPlainText(str(value.get('negative_prompt', '')))
         self.prompt_tabs = QtWidgets.QTabWidget()
+        self.prompt_tabs.setTabBar(_CharacterPromptTabBar(self.prompt_tabs))
         self.prompt_tabs.setObjectName('novelaiPromptTabs')
         self.prompt_tabs.setDocumentMode(True)
         self.prompt_tabs.tabBar().setExpanding(True)

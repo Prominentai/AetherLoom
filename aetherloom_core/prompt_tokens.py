@@ -86,13 +86,15 @@ def _protected_position(text, cursor, syntax):
             and (left == '::' or right == '::')))
 
 
-def completion_token(text, cursor, *, syntax="sd"):
+def completion_token(text, cursor, *, syntax="sd", include_terminated=True):
     """Return the complete tag around a caret, and its query before the caret.
 
     Spaces and underscores belong to the same tag. The span excludes outer
     whitespace, emphasis wrappers and numeric weight fields. A caret inside a
     delimiter, at an empty tag, or in a numeric weight field returns ``None``.
     ``syntax='nai'`` keeps parentheses literal and understands ``1.2::tag::``.
+    Automatic queries can exclude the end of a comma-terminated tag. Explicit
+    completion and insertion still use its span so existing text is replaced.
     """
     if syntax not in ("sd", "nai"):
         raise ValueError("Unknown prompt syntax")
@@ -109,6 +111,11 @@ def completion_token(text, cursor, *, syntax="sd"):
     query = text[start:min(cursor, end)].strip()
     if not query:
         return None
+    if not include_terminated and cursor >= end:
+        following = text[end:]
+        boundary = _skip_tag_spaces(following, _closing_weight_end(following, syntax))
+        if following[boundary:boundary + 1] in (",", "，"):
+            return None
     return TokenSpan(start, end, query)
 
 
