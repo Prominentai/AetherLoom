@@ -1519,7 +1519,7 @@ class DrawingControls(QtWidgets.QWidget):
             if incompatible:
                 text += '。已保留原设置：' + '；'.join(incompatible) + '。'
         else:
-            text = ('使用官网 V5 Curated 超分模型，每次处理一张底图。' if action == 'upscale' else
+            text = ('V5 Curated 2× 超分。超过 314 万像素或单边 4096 的底图会先等比缩小，再放大。' if action == 'upscale' else
                     '使用独立的 Director 图像工具，每次处理一张底图。')
             if action == 'augment' and method == 'pixel-snap':
                 incompatible.append('像素对齐暂不支持')

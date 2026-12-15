@@ -23,14 +23,15 @@ import time
 import zipfile
 
 import requests
-from PIL import Image, ImageOps, UnidentifiedImageError
+from PIL import Image, UnidentifiedImageError
 
 from .catalog import (capabilities, validate_options, active_references, director_size,
                       DATASET_MODES, precise_caption)
 from .prompts import build_prompts, resolve_options
-from . import task_records
+from . import media, task_records
 from .masks import upload_mask
 from .upload_cache import UploadPlan
+from .transport import ImageBody, transfer_timeout
 
 IMAGE_API = "https://image.novelai.net"
 # Persistent image tokens require the image service, including account queries.
@@ -41,7 +42,6 @@ MAX_RESPONSE = 128 * 1024 * 1024
 MAX_PIXELS = 16_777_216
 # Official standalone-upscaler model; live 512x512 -> 1024x1024 verified 2026-09-22.
 UPSCALE_MODEL = "nai-diffusion-5-curated"
-UPSCALE_FACTOR = 2
 MAX_VIBE = 16 * 1024 * 1024
 MAX_EVENT = 90 * 1024 * 1024
 _VIBE_CACHE = OrderedDict()
@@ -143,16 +143,6 @@ def _progress(callback, phase, message, progress=None):
         callback(value)
 
 
-def _payload_size(value):
-    if isinstance(value, str):
-        return len(value.encode("utf-8")) + 2
-    if isinstance(value, dict):
-        return sum(_payload_size(k) + _payload_size(v) + 2 for k, v in value.items()) + 2
-    if isinstance(value, (list, tuple)):
-        return sum(_payload_size(v) + 1 for v in value) + 2
-    return 32
-
-
 def _correlation_id():
     """NovelAI requires six ASCII letters or digits, including on GET requests."""
     return "".join(secrets.choice(string.ascii_letters + string.digits) for _ in range(6))
@@ -160,21 +150,41 @@ def _correlation_id():
 
 def _request(session, method, url, token, *, payload=None, params=None,
              accept="application/json", timeout=(15, 90), stop=None,
-             upload_plan=None, correlation=None):
+             upload_plan=None, correlation=None, progress=None):
     _check_stop(stop)
-    if payload is not None and _payload_size(payload) > MAX_RESPONSE:
-        raise ValueError("请求数据超过 128 MiB，请减少参考图或输入尺寸")
     correlation = correlation or _correlation_id()
+    headers = {"Authorization": "Bearer " + token, "Accept": accept, "x-correlation-id": correlation}
+    body = None
+    phase = "连接"
+    if payload is not None:
+        vibe = url.endswith("/ai/encode-vibe")
+
+        def notify(sent, total):
+            nonlocal phase
+            if sent < total:
+                phase = "上传"
+                _progress(progress, "uploading",
+                          f"正在上传{' Vibe ' if vibe else ''}素材 · {sent * 100 // total}%（共 {total / 1048576:.2f} MiB）")
+            else:
+                phase = "等待编码" if vibe else "等待生成"
+                label = "等待 Vibe 编码结果…" if vibe else "等待生成…"
+                _progress(progress, "waiting", ("素材上传完成，" if has_media else "请求已发送，") + label)
+
+        body = ImageBody(payload, lambda: _check_stop(stop), notify)
+        has_media = body.has_media
+        if len(body) > MAX_RESPONSE:
+            raise ValueError("请求数据超过 128 MiB，请减少参考图或输入尺寸")
+        headers["Content-Type"] = body.content_type
+        if has_media:
+            timeout = transfer_timeout(timeout, len(body))
     try:
         # redirects are not followed: a paid POST must never be replayed.
-        response = session.request(method, url, json=payload, params=params, stream=True,
-                                   headers={"Authorization": "Bearer " + token,
-                                            "Accept": accept, "x-correlation-id": correlation},
+        response = session.request(method, url, data=body, params=params, stream=True, headers=headers,
                                    timeout=timeout, allow_redirects=False)
     except requests.RequestException:
         _check_stop(stop)
         suffix = "结果可能已生成并计费，未自动重试" if method == "POST" else "未自动重试"
-        raise NovelAIError(f"NovelAI 网络请求失败或超时（请求 {correlation}）；{suffix}") from None
+        raise NovelAIError(f"NovelAI {phase}时网络请求失败或超时（请求 {correlation}）；{suffix}") from None
     if not 200 <= response.status_code < 300:
         try:
             raw = _read_bytes(response, 64 * 1024, stop)
@@ -232,24 +242,13 @@ def _read_bytes(response, limit, stop=None):
     return bytes(data)
 
 
-def _open_image(path):
-    try:
-        p = Path(path)
-        if not p.is_file() or p.stat().st_size > MAX_INPUT:
-            raise ValueError("输入图像不存在或超过 32 MiB")
-        with Image.open(p) as image:
-            if image.width * image.height > MAX_PIXELS or getattr(image, "n_frames", 1) != 1:
-                raise ValueError("输入图像须为单帧且不超过 16777216 像素")
-            if image.format not in ("PNG", "JPEG", "WEBP", "BMP"):
-                raise ValueError("输入图像格式只支持 PNG、JPEG、WebP、BMP")
-            image.load()
-            return ImageOps.exif_transpose(image).copy()
-    except (OSError, UnidentifiedImageError, Image.DecompressionBombError):
-        raise ValueError("无法读取输入图像，请选择有效的本地图像文件") from None
+_open_image = media.read_source
 
 
 def _png(image):
     out = BytesIO()
+    # Do not upload source EXIF, profiles or embedded prompts.
+    image.info.clear()
     image.save(out, format="PNG")
     data = out.getvalue()
     if len(data) > MAX_INPUT:
@@ -258,20 +257,32 @@ def _png(image):
 
 
 def _rgba_or_rgb(image, alpha, background="white"):
-    rgba = image.convert("RGBA")
     if alpha:
-        return rgba
-    canvas = Image.new("RGBA", image.size, background)
-    canvas.alpha_composite(rgba)
-    return canvas.convert("RGB")
+        return image if image.mode == "RGBA" else image.convert("RGBA")
+    if "A" not in image.getbands() and "transparency" not in image.info:
+        return image if image.mode == "RGB" else image.convert("RGB")
+    with image.convert("RGBA") as rgba:
+        canvas = Image.new("RGB", image.size, background)
+        canvas.paste(rgba, mask=rgba.getchannel("A"))
+        return canvas
 
 
-def prepare_image(path, size=None, *, alpha=False):
-    image = _open_image(path)
-    image = _rgba_or_rgb(image, alpha)
-    if size and image.size != tuple(size):
-        image = image.resize(tuple(size), Image.Resampling.LANCZOS)
-    return _png(image), image.size
+def prepare_image(path, size=None, *, alpha=False, progress=None):
+    with _open_image(path) as source:
+        target = tuple(size) if size else media.fit_upload(source.size)
+        if source.width * source.height > target[0] * target[1]:
+            _progress(progress, "preparing",
+                      f"正在压缩上传副本 · {source.width}×{source.height} → {target[0]}×{target[1]}")
+        # Reduce an oversized RGB source before adding a full alpha plane.
+        if source.mode == "RGB" and "transparency" not in source.info and source.size != target:
+            with source.resize(target, Image.Resampling.LANCZOS) as scaled:
+                with _rgba_or_rgb(scaled, alpha) as image:
+                    return _png(image), target
+        with _rgba_or_rgb(source, alpha) as image:
+            if image.size == target:
+                return _png(image), target
+            with image.resize(target, Image.Resampling.LANCZOS) as scaled:
+                return _png(scaled), target
 
 
 def prepare_mask(path, original_size, target_size):
@@ -309,8 +320,16 @@ def _precise_image(path, *, v5=False):
             sx, sy = image.width / resized_w, image.height / resized_h
             box = (left * sx, top * sy, min(image.width, (left + width) * sx),
                    min(image.height, (top + height) * sy))
-            return _png(image.convert("RGBA").resize((width, height), Image.Resampling.LANCZOS, box))
-    image = _rgba_or_rgb(_open_image(path), False, "black")
+            if image.mode == "RGB" and "transparency" not in image.info:
+                with image.resize((width, height), Image.Resampling.LANCZOS, box) as scaled:
+                    return _png(scaled.convert("RGBA"))
+            with _rgba_or_rgb(image, True) as rgba:
+                return _png(rgba.resize((width, height), Image.Resampling.LANCZOS, box))
+    with _open_image(path) as source, _rgba_or_rgb(source, False, "black") as image:
+        return _padded_precise(image)
+
+
+def _padded_precise(image):
     ratio = image.width / image.height
     size = min(((1024, 1536), (1536, 1024), (1472, 1472)), key=lambda s: abs(s[0] / s[1] - ratio))
     # Match the official resize-and-pad preprocessing, including upscaling.
@@ -321,22 +340,19 @@ def _precise_image(path, *, v5=False):
     return _png(canvas)
 
 
-def _vibe(session, token, model, reference, stop, cache_dir, progress, timeout):
+def _vibe(session, token, model, info, image, key, stop, cache_dir, progress, timeout):
     # Encoding may charge Anlas. Concurrent tasks must recheck the shared cache
     # after the first encoding completes rather than paying for the same image twice.
     while not _VIBE_ENCODE_LOCK.acquire(timeout=0.1):
         _check_stop(stop)
     try:
         _check_stop(stop)
-        return _vibe_locked(session, token, model, reference, stop, cache_dir, progress, timeout)
+        return _vibe_locked(session, token, model, info, image, key, stop, cache_dir, progress, timeout)
     finally:
         _VIBE_ENCODE_LOCK.release()
 
 
-def _vibe_locked(session, token, model, reference, stop, cache_dir, progress, timeout):
-    image, _ = prepare_image(reference["path"], alpha=False)
-    info = reference["information_extracted"]
-    key = hashlib.sha256((model + "\0" + str(info) + "\0" + image).encode("ascii")).hexdigest()
+def _vibe_locked(session, token, model, info, image, key, stop, cache_dir, progress, timeout):
     cached_path = Path(cache_dir) / (key + ".naivibe") if cache_dir else None
     with _CACHE_LOCK:
         cached = _VIBE_CACHE.get(key)
@@ -349,7 +365,7 @@ def _vibe_locked(session, token, model, reference, stop, cache_dir, progress, ti
     _progress(progress, "encoding", "正在编码 Vibe 参考图（此操作可能消耗 Anlas，完成后缓存）")
     response = _request(session, "POST", IMAGE_API + "/ai/encode-vibe", token,
                         payload=dict(image=image, model=model, information_extracted=info),
-                        accept="application/octet-stream", stop=stop, timeout=(15, timeout))
+                        accept="application/octet-stream", stop=stop, timeout=(15, timeout), progress=progress)
     try:
         data = _read_bytes(response, MAX_VIBE, stop)
     finally:
@@ -384,7 +400,7 @@ def _task_vibe(session, token, model, reference, stop, cache_dir, progress, time
     Bytes live in the frozen task directory, never in each waiting task's RAM.
     A missing/corrupt pin is terminal: it must not become another paid encode.
     """
-    image, unused = prepare_image(reference['path'], alpha=False)
+    image, _ = prepare_image(reference['path'], alpha=False, progress=progress)
     info = reference['information_extracted']
     key = hashlib.sha256((model + "\0" + str(info) + "\0" + image).encode('ascii')).hexdigest()
     pins = state.setdefault('vibe_assets', {})
@@ -404,7 +420,7 @@ def _task_vibe(session, token, model, reference, stop, cache_dir, progress, time
     # Mark before invoking the encoder. Unknown outcomes must never be replayed
     # even if a caller accidentally reuses this state outside QueueService.
     pins[key] = {'ready': False}
-    encoded = _vibe(session, token, model, reference, stop, cache_dir, progress, timeout)
+    encoded = _vibe(session, token, model, info, image, key, stop, cache_dir, progress, timeout)
     try:
         data = base64.b64decode(encoded, validate=True)
         if not 0 < len(data) <= MAX_VIBE:
@@ -709,14 +725,10 @@ def run_image(snapshot, token, *, stop=None, on_preview=None, on_progress=None, 
                 state["resolved_tool"] = resolve_options(tool)
             resolved_tool = state.get("resolved_tool") if o["action"] == "augment" else None
             if o["action"] != "generate":
-                original = _open_image(o["image_path"])
-                original_size = original.size
-                original.close()
-                if o["action"] == "upscale" and original_size[0] * original_size[1] * UPSCALE_FACTOR ** 2 > MAX_PIXELS:
-                    raise ValueError("2×超分结果将超过本地 16777216 像素限制，请使用不超过 4194304 像素的输入图像")
+                original_size = media.read_source(o["image_path"], dimensions_only=True)
                 if o["action"] in ("img2img", "infill"):
                     params["image"], _ = prepare_image(o["image_path"], (o["width"], o["height"]),
-                                                       alpha=capabilities(o["model"])["transparency"])
+                                                       alpha=capabilities(o["model"])["transparency"], progress=on_progress)
                 if o["action"] == "infill":
                     params["mask"] = prepare_mask(o["mask_path"], original_size, (o["width"], o["height"]))
                     params["add_original_image"] = o["add_original_image"]
@@ -726,19 +738,27 @@ def run_image(snapshot, token, *, stop=None, on_preview=None, on_progress=None, 
             input_total = 0
             refs = active_references(o) if generation else []
             for reference in refs:
-                _open_image(reference["path"]).close()
+                _check_stop(stop)
                 input_total += Path(reference["path"]).stat().st_size
-                if input_total > MAX_RESPONSE:
-                    raise ValueError("参考图总大小超过 128 MiB")
+                media.check_references(input_total)
             if refs and refs[0]["kind"] == "vibe":
-                # A valid small JPEG can expand beyond MAX_INPUT when converted
-                # to PNG. Discover every such local failure before any paid
-                # encoding, without retaining all full-size images in memory.
+                # Verify local data before any billable encode. Bounded RGB
+                # conversion fits comfortably below the per-PNG size limit.
                 for reference in refs:
-                    prepare_image(reference["path"], alpha=False)
+                    _check_stop(stop)
+                    _open_image(reference["path"]).close()
             if o["action"] in ("generate", "img2img", "infill"):
                 if refs and refs[0]["kind"] == "vibe":
-                    params["reference_image_multiple"] = [_task_vibe(session, token, o["model"], ref, stop, cache_dir, on_progress, o["timeout"], state, task_cache_dir) for ref in refs]
+                    params["reference_image_multiple"] = []
+                    encoded_size = 0
+                    for ref in refs:
+                        _check_stop(stop)
+                        params["reference_image_multiple"].append(
+                            _task_vibe(session, token, o["model"], ref, stop, cache_dir,
+                                       on_progress, o["timeout"], state, task_cache_dir))
+                        encoded_size += len(params["reference_image_multiple"][-1])
+                        if encoded_size > MAX_RESPONSE:
+                            raise ValueError("Vibe 编码总量超过本地内存限制，请减少参考图")
                     strengths = [r["strength"] for r in refs]
                     total_strength = sum(abs(v) for v in strengths)
                     if o["normalize_reference_strength_multiple"] and len(strengths) > 1 and total_strength > 1:
@@ -747,13 +767,18 @@ def run_image(snapshot, token, *, stop=None, on_preview=None, on_progress=None, 
                 elif refs:
                     v5 = capabilities(o["model"])["outfit"]
                     params["director_reference_images"] = []
-                    encoded_size = _payload_size(request)
+                    encoded_size = sum(len(params.get(k, "")) for k in ("image", "mask"))
+                    last_update = 0
                     for ref in refs:
                         _check_stop(stop)
+                        if time.monotonic() >= last_update:
+                            _progress(on_progress, "preparing",
+                                      f"正在处理精确参考图 · {len(params['director_reference_images']) + 1}/{len(refs)}")
+                            last_update = time.monotonic() + .25
                         params["director_reference_images"].append(_precise_image(ref["path"], v5=v5))
                         encoded_size += len(params["director_reference_images"][-1])
                         if encoded_size > MAX_RESPONSE:
-                            raise ValueError("请求数据超过 128 MiB，请减少参考图或输入尺寸")
+                            raise ValueError("参考图编码总量超过本地内存限制，请减少参考图")
                     params["director_reference_descriptions"] = [
                         dict(caption=dict(base_caption=precise_caption(r, o["model"]), char_captions=[]),
                              legacy_uc=False) for r in refs]
@@ -766,8 +791,9 @@ def run_image(snapshot, token, *, stop=None, on_preview=None, on_progress=None, 
                     params["stream"] = "sse"
                 accept = "text/event-stream" if o["stream"] else "application/json"
             else:
-                target_size = director_size(*original_size) if o["action"] == "augment" else None
-                image, size = prepare_image(o["image_path"], target_size, alpha=True)
+                target_size = (director_size(*original_size) if o["action"] == "augment"
+                               else media.fit_upload(original_size, upscale=True))
+                image, size = prepare_image(o["image_path"], target_size, alpha=True, progress=on_progress)
                 if o["action"] == "upscale":
                     endpoint = "/ai/upscale"
                     request = dict(image=image, model=o["model"], declared_blur_sigma=o["declared_blur_sigma"])
@@ -800,7 +826,7 @@ def run_image(snapshot, token, *, stop=None, on_preview=None, on_progress=None, 
                 try:
                     response = _request(session, "POST", IMAGE_API + endpoint, token,
                                         payload=wire, accept=accept, stop=stop, timeout=(15, o["timeout"]),
-                                        upload_plan=plan, correlation=correlation)
+                                        upload_plan=plan, correlation=correlation, progress=on_progress)
                 except _CacheMiss:
                     if repair:
                         raise
@@ -810,7 +836,9 @@ def run_image(snapshot, token, *, stop=None, on_preview=None, on_progress=None, 
                 plan.accepted()
             # Avoid keeping multiple full encoded inputs alive throughout a
             # long stream while other jobs begin submitting their own assets.
-            del plan, wire
+            del plan, wire, request
+            if not generation:
+                del image
             for field in ("image", "mask", "reference_image_multiple", "director_reference_images"):
                 params.pop(field, None)
             _progress(on_progress, "accepted", "NovelAI 已接受请求，正在接收结果")
@@ -819,6 +847,7 @@ def run_image(snapshot, token, *, stop=None, on_preview=None, on_progress=None, 
                     raise NovelAIError("流式端点没有返回 SSE；未改用其他端点或重试")
                 result = _sse(response, o["n_samples"], stop, on_preview, on_progress, token)
             else:
+                _progress(on_progress, "receiving", "正在接收生成结果…")
                 raw = _read_bytes(response, MAX_RESPONSE, stop)
                 result = _parse_images(raw, response.headers.get("Content-Type", "").lower())
             if o["action"] in ("generate", "img2img", "infill"):

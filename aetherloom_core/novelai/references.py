@@ -16,7 +16,7 @@ from .styles import workspace_stylesheet as app_stylesheet, workspace_palette as
 from aetherloom_core.ui.design import CONTROL
 from aetherloom_core.ui.widgets import _ComboWheelBlocker
 from .catalog import MAX_REFERENCES, reference_defaults
-from .client import MAX_INPUT, MAX_PIXELS
+from . import media
 from .jobs import Job
 
 
@@ -98,7 +98,7 @@ def _read_thumbnail(path):
     try:
         source = Path(path)
         stat = source.stat()
-        if not source.is_file() or stat.st_size > MAX_INPUT:
+        if not source.is_file() or stat.st_size > media.MAX_SOURCE_BYTES:
             return QtGui.QImage()
         key = (str(source.resolve()), stat.st_mtime_ns, stat.st_size)
         with _THUMBNAIL_LOCK:
@@ -108,7 +108,7 @@ def _read_thumbnail(path):
         reader = QtGui.QImageReader(str(source))
         reader.setAutoTransform(True)
         size = reader.size()
-        if not size.isValid() or size.width() * size.height() > 32_000_000:
+        if not size.isValid() or size.width() * size.height() > media.MAX_SOURCE_PIXELS:
             return QtGui.QImage()
         reader.setScaledSize(size.scaled(112, 112, QtCore.Qt.KeepAspectRatio))
         image = reader.read()
@@ -239,14 +239,10 @@ def _thumbnail_loader():
 def prepare_reference_image(path, directory):
     """Validate early and normalize supported static imports to an API-ready PNG."""
     source = Path(path)
-    if not source.is_file() or source.stat().st_size > MAX_INPUT:
-        raise ValueError('文件不存在或超过 32 MiB')
+    media.check_bytes(source.stat().st_size)
     try:
         with Image.open(source) as image:
-            if image.width * image.height > MAX_PIXELS:
-                raise ValueError('图像超过 16777216 像素')
-            if getattr(image, 'n_frames', 1) != 1:
-                raise ValueError('请先导出需要使用的静态图像帧')
+            media.check_frame(image)
             if image.format in ('PNG', 'JPEG', 'WEBP', 'BMP'):
                 image.verify()
                 return source.resolve()
@@ -265,10 +261,10 @@ def prepare_reference_image(path, directory):
                 atomic_png(normalized, destination)
         finally:
             normalized.close()
-        if destination.stat().st_size > MAX_INPUT:
+        if destination.stat().st_size > media.MAX_SOURCE_BYTES:
             if created:
                 destination.unlink(missing_ok=True)
-            raise ValueError('转换后的图像超过 32 MiB')
+            raise ValueError('转换后的图像超过 128 MiB')
         return destination.resolve()
     except (OSError, UnidentifiedImageError, Image.DecompressionBombError):
         raise ValueError('无法读取有效图像') from None

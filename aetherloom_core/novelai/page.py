@@ -732,12 +732,10 @@ class NovelAIPage(QtWidgets.QWidget):
             return False
         try:
             from PIL import Image, ImageOps
-            from .client import MAX_INPUT, MAX_PIXELS
-            if Path(path).stat().st_size > MAX_INPUT:
-                raise ValueError('输入图像超过 32 MB')
+            from . import media
+            media.check_bytes(Path(path).stat().st_size)
             with Image.open(path) as image:
-                if image.width * image.height > MAX_PIXELS or getattr(image, 'n_frames', 1) != 1:
-                    raise ValueError('请选择不超过 16777216 像素的静态图像。')
+                media.check_frame(image)
                 width, height = image.size
                 if image.getexif().get(274) in (5, 6, 7, 8):
                     width, height = height, width
@@ -1544,7 +1542,7 @@ class NovelAIPage(QtWidgets.QWidget):
             return
         task = self._queue.get_task(task_id)
         if task and task['state'] in ('preparing', 'running', 'saving') and (
-                self._preview_task_id in (None, task_id)):
+                self._preview_task_id in (None, task_id) or self._pending_preview_task_id == task_id):
             message = value.get('message', '正在生成…') if isinstance(value, dict) else str(value)
             self.status_message(f'任务 #{task["index"]} · {message}')
             if self._follow_queue_preview and self._preview_task_id == task_id and not self._task_results:

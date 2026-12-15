@@ -261,8 +261,8 @@ def import_options(data, *, trusted_paths=False):
 
 def read_image_settings(path):
     path = Path(path)
-    if path.stat().st_size > 64 * 1024 * 1024:
-        raise ValueError('导入图片超过 64 MB')
+    from .media import check_bytes
+    check_bytes(path.stat().st_size)
     with Image.open(path) as image:
         if image.width * image.height > 40_000_000:
             raise ValueError('图片尺寸过大')

@@ -5,6 +5,7 @@ import shutil
 from pathlib import Path
 from PIL import Image, ImageOps, PngImagePlugin
 from aetherloom_core import mask_assets
+from . import media
 
 
 def prepare_editor_input(original, draft_mask, input_dir, temporary):
@@ -57,7 +58,7 @@ def prepare_editor_input(original, draft_mask, input_dir, temporary):
             paint.close()
 
 
-def prepare(snapshot, draft_mask, input_dir, temporary):
+def prepare(snapshot, draft_mask, input_dir, temporary, *, frozen=False):
     options = copy.deepcopy(snapshot)
     action = options.get('action', 'generate')
     needs_image = action in ('img2img', 'infill', 'augment', 'upscale')
@@ -69,10 +70,7 @@ def prepare(snapshot, draft_mask, input_dir, temporary):
                 original, draft_mask, input_dir, temporary)
         elif options.get('action') == 'infill' and not options.get('mask_path'):
             with Image.open(original) as source:
-                if source.width * source.height > mask_assets.MAX_PIXELS:
-                    raise ValueError('输入图像超过 3200 万像素')
-                if getattr(source, 'n_frames', 1) != 1:
-                    raise ValueError('请先导出需要使用的静态图像帧')
+                media.check_frame(source)
                 with ImageOps.exif_transpose(source) as image, mask_assets.image_mask(image) as mask:
                     if not mask.getbbox():
                         raise ValueError('请先绘制或导入遮罩，再进行局部重绘。')
@@ -91,14 +89,13 @@ def prepare(snapshot, draft_mask, input_dir, temporary):
         if not source:
             continue
         source = Path(source)
-        if source.stat().st_size > 32 * 1024 * 1024:
-            raise ValueError('输入图像超过 32 MB')
+        media.check_bytes(source.stat().st_size)
         with Image.open(source) as image:
-            if image.width * image.height > mask_assets.MAX_PIXELS:
-                raise ValueError('输入图像超过 3200 万像素')
-            if getattr(image, 'n_frames', 1) != 1:
-                raise ValueError('请先导出需要使用的静态图像帧')
+            media.check_frame(image)
             image.verify()
+        # Queue inputs already live in the task's private immutable directory.
+        if frozen:
+            continue
         destination = Path(temporary) / f'input-{index}{source.suffix}'
         shutil.copyfile(source, destination)
         record[key] = str(destination)
@@ -106,12 +103,11 @@ def prepare(snapshot, draft_mask, input_dir, temporary):
     if options.get('focused') and options.get('action') == 'infill':
         # Validate the full inputs before cropping: cropping both to one box
         # would otherwise hide a mismatched mask from the API preflight.
-        from .client import _open_image
-        with _open_image(options['image_path']) as image:
+        with media.read_source(options['image_path']) as image:
             base = image.convert('RGBA' if 'A' in image.getbands() or 'transparency' in image.info else 'RGB')
         mask = None
         try:
-            with _open_image(options['mask_path']) as image:
+            with media.read_source(options['mask_path']) as image:
                 if image.size != base.size:
                     raise ValueError('蒙版尺寸必须与原输入图像一致')
                 if image.mode not in ('1', 'L', 'RGB'):

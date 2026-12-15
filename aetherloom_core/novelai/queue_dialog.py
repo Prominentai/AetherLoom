@@ -77,8 +77,16 @@ def _state_label(task):
         return ('已停止接收' if task['state'] == 'cancelled' else STATES.get(task['state'], '未知状态')) + ' · 结果未知'
     if task['state'] == 'cancelled' and task.get('submitted'):
         return '已停止接收'
-    if task['state'] == 'running' and not task.get('accepted'):
-        return '正在提交'
+    if task['state'] == 'running':
+        phase = task.get('phase')
+        if phase == 'uploading':
+            return '上传素材'
+        if phase == 'waiting':
+            return '等待响应'
+        if phase == 'receiving':
+            return '接收结果'
+        if not task.get('accepted'):
+            return '正在提交'
     return STATES.get(task['state'], '未知状态')
 
 
@@ -100,6 +108,7 @@ def _summary(task, position):
                 media += '（失效后补传）'
     return {
         'media': media,
+        'phase': task['progress'].get('phase') if isinstance(task.get('progress'), dict) else None,
         'id': _text(task.get('id'), 160), 'index': _text(task.get('index', position + 1), 24),
         'submitted': task.get('submitted') is True, 'accepted': task.get('accepted') is True,
         'result_unknown': task.get('result_unknown') is True,
@@ -561,7 +570,7 @@ class QueueDialog(QtWidgets.QDialog):
                 if row['next_retry']:
                     lines.append('下次轮试：' + row['next_retry'])
             if row['progress']:
-                lines.append('服务进度：' + row['progress'])
+                lines.append('任务进度：' + row['progress'])
             if row['message'] and row['message'] != row['progress']:
                 lines.append('说明：' + row['message'])
             if row['state'] == 'cancelled' and row['submitted']:

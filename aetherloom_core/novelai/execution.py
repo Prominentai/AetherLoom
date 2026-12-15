@@ -10,10 +10,7 @@ from pathlib import Path
 from PIL import Image
 
 from aetherloom_core import mask_assets
-from . import billing, catalog, client, composition, storage, task_records
-
-
-MAX_INPUT_BYTES = 32 * 1024 * 1024
+from . import billing, catalog, client, composition, media, storage, task_records
 
 
 def check_stop(job):
@@ -60,14 +57,13 @@ def capture_sources(snapshot, draft):
             continue
         if not stat.S_ISREG(metadata.st_mode):
             raise ValueError('输入必须是普通文件：' + source)
-        if metadata.st_size > MAX_INPUT_BYTES:
-            raise ValueError('输入图像超过 32 MB：' + source)
+        media.check_bytes(metadata.st_size)
         if binding[:2] == ('snapshot', 'references'):
             reference_bytes += metadata.st_size
-            if reference_bytes > client.MAX_RESPONSE:
-                raise ValueError('参考图总大小超过 128 MiB')
+            media.check_references(reference_bytes)
         captured.append((binding, source, _signature(metadata)))
-    return {'bindings': captured, 'matching_draft': matching}
+    return {'bindings': captured, 'matching_draft': matching,
+            'bytes': sum(signature[2] for _, _, signature in captured if signature)}
 
 
 class FrozenInputs:
@@ -131,8 +127,7 @@ def freeze_inputs(context, job):
                                 if not block:
                                     break
                                 count += len(block)
-                                if count > MAX_INPUT_BYTES:
-                                    raise ValueError('输入图像超过 32 MB：' + source)
+                                media.check_bytes(count)
                                 outgoing.write(block)
                         if (_signature(os.fstat(incoming.fileno())) != signature
                                 or _signature(os.stat(source)) != signature or count != signature[2]):
@@ -180,6 +175,8 @@ def input_size(snapshot, draft=None):
                 return None
             if orientation in (3, 5, 6, 7):
                 width, height = height, width
+        if snapshot['action'] == 'upscale':
+            return media.fit_upload((width, height), upscale=True)
         return width, height
     except (OSError, ValueError, TypeError, Image.DecompressionBombError):
         # The normal request validation will report the invalid input. Until then,
@@ -224,7 +221,7 @@ def _prepare(context):
     prepared = Path(frozen.directory) / 'prepared'
     prepared.mkdir(exist_ok=True)
     options, mask, focused = composition.prepare(frozen.snapshot, frozen.draft,
-                                                  context['input_dir'], str(prepared))
+                                                  context['input_dir'], str(prepared), frozen=True)
     if mask:
         mask['source'] = context['snapshot'].get('image_path', mask.get('source', ''))
     focused_files = None

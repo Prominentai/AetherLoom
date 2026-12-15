@@ -15,6 +15,7 @@ from .jobs import Job
 TERMINAL = frozenset(('succeeded', 'failed', 'cancelled'))
 WAITING = frozenset(('queued', 'preparing', 'ready', 'retry_wait'))
 MAX_STAGED_AHEAD = 8
+MAX_STAGED_BYTES = 384 * 1024 * 1024
 
 
 def _worker(context, job, operation):
@@ -352,12 +353,16 @@ class QueueService(QtCore.QObject):
         self._pump_scheduled = False
         if self._closed or self._suspend:
             return
-        staged_count = sum(task['state'] in ('ready', 'retry_wait') for task in self.tasks)
+        staged = [task for task in self.tasks if task['state'] in ('ready', 'retry_wait')]
         if (self._stage_job is None and not self.paused and not self.rate_limited
-                and staged_count < MAX_STAGED_AHEAD):
+                and len(staged) < MAX_STAGED_AHEAD):
             task = next((task for task in self.tasks if task['state'] == 'queued'), None)
             if task is not None:
-                self._start_stage(task)
+                # Freeze at least the FIFO head even if a single task is large.
+                # Do not eagerly duplicate a batch of huge inputs on disk.
+                total = sum(self._contexts[item['id']]['sources']['bytes'] for item in staged + [task])
+                if not staged or total <= MAX_STAGED_BYTES:
+                    self._start_stage(task)
         while (not self._closed and not self.paused and not self.rate_limited
                and self.active_count < self._concurrency):
             # Only the head may submit until its generation POST is accepted.

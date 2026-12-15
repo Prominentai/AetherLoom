@@ -4,7 +4,7 @@ import copy
 import os
 from decimal import Decimal
 
-from aetherloom_core.novelai import catalog
+from aetherloom_core.novelai import catalog, media
 
 
 KIND_ACTIONS = {
@@ -239,12 +239,10 @@ def _checked_media(path, checked):
     key = ('image', identity)
     if key in checked:
         return checked[key]
-    if before.st_size > 32 * 1024 * 1024:
-        raise ValueError('NovelAI 输入图像超过 32 MiB')
+    media.check_bytes(before.st_size)
     try:
         with Image.open(path) as image:
-            if image.width * image.height > 16_777_216 or getattr(image, 'n_frames', 1) != 1:
-                raise ValueError('NovelAI 输入图像须为单帧且不超过 16777216 像素')
+            media.check_frame(image)
             if image.format not in ('PNG', 'JPEG', 'WEBP', 'BMP'):
                 raise ValueError('NovelAI 输入图像格式只支持 PNG、JPEG、WebP、BMP')
             image.verify()
@@ -264,33 +262,6 @@ def _checked_media(path, checked):
     return info
 
 
-def _check_vibe_png(path, info, checked):
-    """A compact JPEG may exceed the client's limit after PNG conversion."""
-    from PIL import Image, ImageOps
-    key = ('vibe_png', info['identity'])
-    if key in checked:
-        return
-
-    class SizeCounter:
-        size = 0
-
-        def write(self, data):
-            self.size += len(data)
-            if self.size > 32 * 1024 * 1024:
-                raise ValueError('NovelAI Vibe 参考图编码为 PNG 后超过 32 MiB')
-            return len(data)
-
-        def flush(self):
-            pass
-
-    with Image.open(path) as source, ImageOps.exif_transpose(source) as oriented:
-        with oriented.convert('RGBA') as rgba, Image.new('RGBA', oriented.size, 'white') as flattened:
-            flattened.alpha_composite(rgba)
-            with flattened.convert('RGB') as image:
-                image.save(SizeCounter(), format='PNG')
-    checked[key] = True
-
-
 def validate_media(options, *, checked=None):
     """Check active media for all rows before the queue can submit the first.
 
@@ -303,8 +274,6 @@ def validate_media(options, *, checked=None):
     action = options['action']
     if action != 'generate':
         original = _checked_media(options['image_path'], checked)
-        if action == 'upscale' and original['size'][0] * original['size'][1] > 4_194_304:
-            raise ValueError('NovelAI 2×超分的输入图像不能超过 4194304 像素')
     if action == 'infill':
         info = _checked_media(options['mask_path'], checked)
         if info['size'] != original['size']:
@@ -341,10 +310,7 @@ def validate_media(options, *, checked=None):
         for reference in catalog.active_references(options):
             info = _checked_media(reference['path'], checked)
             total += info['bytes']
-            if total > 128 * 1024 * 1024:
-                raise ValueError('NovelAI 参考图总大小超过 128 MiB')
-            if reference['kind'] == 'vibe':
-                _check_vibe_png(reference['path'], info, checked)
+            media.check_references(total)
 
 
 def fingerprint_params(node, connected=()):

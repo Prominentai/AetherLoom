@@ -35,8 +35,8 @@ def _read_image(reader, *, stream=False):
 
 def preview_image(path, mask=None):
     """Decode the selected original off the GUI thread, without a thumbnail round trip."""
-    if Path(path).stat().st_size > MAX_IMAGE_BYTES:
-        raise ValueError('图片超过 64 MB')
+    from .media import check_bytes
+    check_bytes(Path(path).stat().st_size)
     if not mask:
         return _read_image(QtGui.QImageReader(os.fspath(path)))
     with Image.open(path) as source:
