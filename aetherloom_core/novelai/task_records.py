@@ -20,7 +20,10 @@ SCHEMA_VERSION = 1
 MAX_JSON = 12 * 1024 * 1024
 MAX_ASSET = 32 * 1024 * 1024
 _SECRET_KEYS = frozenset(('api_key', 'api_keys', 'token', 'tokens', 'authorization',
-                         'access_token', 'refresh_token', 'password', 'cookie', 'headers'))
+                         'access_token', 'refresh_token', 'password', 'cookie', 'headers',
+                         'cache_secret_key', 'image_cache_secret_key', 'mask_cache_secret_key',
+                         'reference_image_cache_secret_key', 'director_reference_images_cached',
+                         'reference_image_multiple_cached'))
 _BINARY_KEYS = frozenset(('image', 'mask', 'reference_image', 'reference_image_multiple',
                          'director_reference_images', 'png', 'paint_png', 'bytes'))
 _NAME = re.compile(r'^(\d{20})-([a-f0-9]{32})\.json$')

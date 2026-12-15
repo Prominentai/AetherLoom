@@ -300,6 +300,9 @@ class QueueService(QtCore.QObject):
         tasks = []
         for document in page['records']:
             task = copy.deepcopy(document['task'])
+            request = document.get('request')
+            if isinstance(request, dict) and isinstance(request.get('media_cache'), dict):
+                task['request'] = {'media_cache': copy.deepcopy(request['media_cache'])}
             task.update(record_path=document['record_path'], record_error='', historical=True)
             identity = task.get('id')
             if not isinstance(identity, str):

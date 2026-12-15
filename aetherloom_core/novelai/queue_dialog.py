@@ -89,7 +89,17 @@ def _summary(task, position):
     attempts = integer(task.get('attempts', 0))
     key_index = integer(task.get('key_index', 0))
     key_count = integer(task.get('key_count', 0))
+    request = task.get('request')
+    cache = request.get('media_cache') if isinstance(request, dict) else None
+    media = ''
+    if isinstance(cache, dict):
+        uploads, reused = integer(cache.get('uploads')), integer(cache.get('reused'))
+        if uploads or reused:
+            media = f'上传 {uploads} 项，复用 {reused} 项'
+            if cache.get('repaired'):
+                media += '（失效后补传）'
     return {
+        'media': media,
         'id': _text(task.get('id'), 160), 'index': _text(task.get('index', position + 1), 24),
         'submitted': task.get('submitted') is True, 'accepted': task.get('accepted') is True,
         'result_unknown': task.get('result_unknown') is True,
@@ -536,8 +546,10 @@ class QueueDialog(QtWidgets.QDialog):
             lines = [f"任务 #{row['index']} · {row['title']}", f"状态：{_state_label(row)}",
                      f"模型：{row['model'] or '—'}", f"模式：{ACTIONS.get(row['action'], row['action']) or '—'}",
                      f"连接：{row['connection']} · 共 {row['key_count']} 个密钥（按发起时的顺序）",
-                     f"已尝试：{row['attempts']} 次",
+                     f"队列尝试：{row['attempts']} 次",
                      f"发起：{row['created_full']}", f"已保存：{row['result_count']} 张"]
+            if row['media']:
+                lines.append('本次请求素材：' + row['media'])
             if row['record_path']:
                 lines.append('任务记录：' + row['record_path'])
             if row['record_error']:

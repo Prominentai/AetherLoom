@@ -1,4 +1,4 @@
-"""Bounded, cancellable NovelAI client. A POST is attempted exactly once.
+"""Bounded, cancellable NovelAI client. Never replay an ambiguous submission.
 
 No account credentials are read here. The caller passes a persistent API token
 only at request time. Vibe encoding happens only inside run_image and is cached.
@@ -29,6 +29,7 @@ from .catalog import (capabilities, validate_options, active_references, directo
 from .prompts import build_prompts, resolve_options
 from . import task_records
 from .masks import upload_mask
+from .upload_cache import UploadPlan
 
 IMAGE_API = "https://image.novelai.net"
 # Persistent image tokens require the image service, including account queries.
@@ -61,6 +62,10 @@ class Cancelled(NovelAIError):
     pass
 
 
+class _CacheMiss(NovelAIError):
+    """Explicit rejection of a generation that referenced expired assets."""
+
+
 def _cancelled(stop):
     if stop is None:
         return False
@@ -89,6 +94,7 @@ def _safe_message(value, token=""):
         text = text.replace(token, "[凭据已隐藏]")
     text = re.sub(r"(?i)Bearer\s+\S+", "Bearer [已隐藏]", text)
     text = re.sub(r"(?i)(?:token|authorization|api[_ -]?key)\s*[:=]\s*[^,\s}]+", "credential=[已隐藏]", text)
+    text = re.sub(r"(?i)\b[0-9a-f]{64}\b", "[缓存标识已隐藏]", text)
     text = re.sub(r"[A-Za-z0-9_+/=-]{96,}", "[长数据已隐藏]", text)
     text = re.sub(r"[\x00-\x1f\x7f]", " ", text)
     return text[:500]
@@ -108,7 +114,9 @@ def _error_details(value, token=""):
             result = {}
             for key, value in list(item.items())[:20]:
                 label = str(key)
-                hidden = label.lower().replace("-", "_") in sensitive
+                normalized = label.lower().replace("-", "_")
+                hidden = (normalized in sensitive or normalized.endswith("_cached")
+                          or normalized.endswith("cache_secret_key") or normalized == "invalidkeys")
                 result[label[:80]] = "[已隐藏]" if hidden else clean(value, depth + 1)
             return result
         if isinstance(item, (list, tuple)):
@@ -145,11 +153,12 @@ def _payload_size(value):
 
 
 def _request(session, method, url, token, *, payload=None, params=None,
-             accept="application/json", timeout=(15, 90), stop=None):
+             accept="application/json", timeout=(15, 90), stop=None,
+             upload_plan=None, correlation=None):
     _check_stop(stop)
     if payload is not None and _payload_size(payload) > MAX_RESPONSE:
         raise ValueError("请求数据超过 128 MiB，请减少参考图或输入尺寸")
-    correlation = "".join(secrets.choice("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789") for _ in range(6))
+    correlation = correlation or secrets.token_hex(6)
     try:
         # redirects are not followed: a paid POST must never be replayed.
         response = session.request(method, url, json=payload, params=params, stream=True,
@@ -169,6 +178,10 @@ def _request(session, method, url, token, *, payload=None, params=None,
                 details = error.get("details") if isinstance(error, dict) else None
             except (ValueError, UnicodeError):
                 message, details = "", None
+            if (upload_plan is not None and response.status_code == 400 and
+                    message == "INVALID_CACHE_KEYS" and isinstance(details, dict)
+                    and upload_plan.invalidate(details.get("invalidKeys"))):
+                raise _CacheMiss("NovelAI 素材缓存失效，已停止继续补传", status_code=400)
             safe = _error_details(message, token)
             detail_text = _error_details(details, token)
             if detail_text:
@@ -727,12 +740,12 @@ def run_image(snapshot, token, *, stop=None, on_preview=None, on_progress=None, 
                     params["reference_strength_multiple"] = strengths
                 elif refs:
                     v5 = capabilities(o["model"])["outfit"]
-                    images = params["director_reference_images"] = []
+                    params["director_reference_images"] = []
                     encoded_size = _payload_size(request)
                     for ref in refs:
                         _check_stop(stop)
-                        images.append(_precise_image(ref["path"], v5=v5))
-                        encoded_size += len(images[-1])
+                        params["director_reference_images"].append(_precise_image(ref["path"], v5=v5))
+                        encoded_size += len(params["director_reference_images"][-1])
                         if encoded_size > MAX_RESPONSE:
                             raise ValueError("请求数据超过 128 MiB，请减少参考图或输入尺寸")
                     params["director_reference_descriptions"] = [
@@ -762,13 +775,38 @@ def run_image(snapshot, token, *, stop=None, on_preview=None, on_progress=None, 
                         request.update(prompt=prompt, defry=o["defry"])
                 accept = "application/json" if o["action"] == "upscale" else "application/zip"
             _check_stop(stop)
-            if on_request:
-                metadata = task_records.request_metadata(IMAGE_API + endpoint, request)
-                if resolved_tool is not None:
-                    metadata['resolved_tool'] = {'tool_prompt': resolved_tool['prompt']}
-                on_request(metadata)
-            _progress(on_progress, "submitted", "正在向 NovelAI 提交一次请求，请勿重复点击")
-            response = _request(session, "POST", IMAGE_API + endpoint, token, payload=request, accept=accept, stop=stop, timeout=(15, o["timeout"]))
+            plan = UploadPlan(request, token) if generation else None
+            correlation = secrets.token_hex(6)
+            # Only repair an explicitly refused POST. Retain the same seed,
+            # resolved captions, frozen assets, correlation ID and account.
+            for repair in (False, True):
+                _check_stop(stop)
+                wire = plan.payload() if plan else request
+                if on_request:
+                    metadata = task_records.request_metadata(IMAGE_API + endpoint, request)
+                    if plan:
+                        metadata["media_cache"] = dict(plan.summary(), repaired=repair)
+                    if resolved_tool is not None:
+                        metadata['resolved_tool'] = {'tool_prompt': resolved_tool['prompt']}
+                    on_request(metadata)
+                _check_stop(stop)
+                _progress(on_progress, "submitted", "正在补传失效素材" if repair else "正在向 NovelAI 提交请求")
+                try:
+                    response = _request(session, "POST", IMAGE_API + endpoint, token,
+                                        payload=wire, accept=accept, stop=stop, timeout=(15, o["timeout"]),
+                                        upload_plan=plan, correlation=correlation)
+                except _CacheMiss:
+                    if repair:
+                        raise
+                    continue
+                break
+            if plan:
+                plan.accepted()
+            # Avoid keeping multiple full encoded inputs alive throughout a
+            # long stream while other jobs begin submitting their own assets.
+            del plan, wire
+            for field in ("image", "mask", "reference_image_multiple", "director_reference_images"):
+                params.pop(field, None)
             _progress(on_progress, "accepted", "NovelAI 已接受请求，正在接收结果")
             if o["stream"] and o["action"] in ("generate", "img2img", "infill"):
                 if response.headers.get("Content-Type", "").split(";", 1)[0].strip().lower() != "text/event-stream":
