@@ -48,6 +48,7 @@ def capture_sources(snapshot, draft):
             if draft.get(field):
                 bindings.append((('draft', field), draft[field], bool(draft.get(inline))))
     captured = []
+    reference_bytes = 0
     for binding, source, optional in bindings:
         source = os.path.abspath(os.fspath(source))
         try:
@@ -61,6 +62,10 @@ def capture_sources(snapshot, draft):
             raise ValueError('输入必须是普通文件：' + source)
         if metadata.st_size > MAX_INPUT_BYTES:
             raise ValueError('输入图像超过 32 MB：' + source)
+        if binding[:2] == ('snapshot', 'references'):
+            reference_bytes += metadata.st_size
+            if reference_bytes > client.MAX_RESPONSE:
+                raise ValueError('参考图总大小超过 128 MiB')
         captured.append((binding, source, _signature(metadata)))
     return {'bindings': captured, 'matching_draft': matching}
 

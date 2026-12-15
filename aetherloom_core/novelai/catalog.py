@@ -1,11 +1,12 @@
 """Verified public NovelAI image options; no network or Qt dependencies.
 
 Protocol checked against image.novelai.net/docs/doc.json and the public
-novelai.net/image application (36c939a-production), 2026-09-23. V5 Curated's
+novelai.net/image application (09caa75-production), 2026-12-15. V5 Curated's
 web inpaint action switches to V4.5; this client deliberately does not do that.
 """
 from copy import deepcopy
 import math
+import re
 
 SAMPLERS = ("k_euler_ancestral", "k_euler", "k_dpmpp_2s_ancestral",
             "k_dpmpp_2m", "k_dpmpp_2m_sde", "k_dpmpp_sde", "k_dpm_2")
@@ -15,6 +16,10 @@ AUGMENT_METHODS = ("bg-removal", "lineart", "sketch", "colorize", "emotion",
                    "declutter", "declutter-keep-bubbles")
 MAX_GENERATION_PIXELS = 3_145_728
 MAX_STORED_CHARACTERS = 256
+MAX_REFERENCES = 256  # Same bound as a canvas Batch, subject to the request byte limit.
+V5_MEDIUM = "nai-diffusion-5-full-medium"
+MEDIUM_FIXED = dict(steps=14, sampler="k_euler_ancestral", noise_schedule="karras",
+                    cfg_rescale=0., uc_preset="heavy", variety_boost=False)
 
 
 def _caps(model):
@@ -22,7 +27,8 @@ def _caps(model):
     curated = model.endswith("curated")
     return dict(img2img=True, infill=not (v5 and curated),
                 inpaint_model=None if v5 and curated else model + "-inpainting",
-                vibe=not v5, precise=not v5, characters=True,
+                vibe=not v5, precise=True, precise_infill=not v5, outfit=v5,
+                medium=model == V5_MEDIUM, characters=True,
                 max_characters=32 if v5 else 6, free_coordinates=v5,
                 transparency=v5, stream=True, noise_schedule=not v5,
                 variety_boost=not v5, upscale=True, augment=True,
@@ -34,9 +40,60 @@ def _caps(model):
 
 MODELS = [dict(id=i, name=n, capabilities=_caps(i)) for i, n in (
     ("nai-diffusion-5-full", "NAI Diffusion V5 Full"),
+    (V5_MEDIUM, "NAI Diffusion V5 Full Medium"),
     ("nai-diffusion-5-curated", "NAI Diffusion V5 Curated"),
     ("nai-diffusion-4-5-full", "NAI Diffusion V4.5 Full"),
     ("nai-diffusion-4-5-curated", "NAI Diffusion V4.5 Curated"))]
+
+
+# NovelAI's PNG model_name is often just a family name. Source and model_hash
+# distinguish old checkpoints, including the original V4.5 preview names.
+_CHECKPOINTS = {
+    "nai-diffusion-5-full": {"81E2A1BD", "657484A5", "0ADF9AB7"},
+    "nai-diffusion-5-curated": {"AD5A716B", "DB276663"},
+    V5_MEDIUM: {"93F4BD30", "70AB5786"},
+    "nai-diffusion-4-5-full": {"4BDE2A90", "1229B44F", "B9F340FD", "F3D95188"},
+    "nai-diffusion-4-5-curated": {"C02D4F98", "5AB81C7C", "B5A2A797"},
+}
+
+
+def model_from_metadata(model="", model_name="", source="", model_hash=""):
+    """Return a supported base model ID, never an arbitrary display label."""
+    names = [s.strip().lower() for s in (model, model_name, source) if isinstance(s, str)]
+    for name in names:
+        base = name.removesuffix("-inpainting")
+        if base in _CHECKPOINTS:
+            return base
+    hashes = set(re.findall(r"\b[0-9A-F]{8}\b", (str(model_hash) + " " + " ".join(names)).upper()))
+    for key, known in _CHECKPOINTS.items():
+        if hashes & known:
+            return key
+    for name in names:
+        flat = re.sub(r"[\s_.-]+", "", re.sub(r"\s+[0-9a-f]{8}$", "", name))
+        for version, prefix in (("45", "nai-diffusion-4-5-"), ("5", "nai-diffusion-5-")):
+            match = re.fullmatch(r"(?:(?:novelai|nai)?diffusion)?v?" + version +
+                                 r"(fullmedium|medium|fullhigh|full|curated)(?:inpainting)?", flat)
+            if match:
+                variant = match[1].replace("high", "")
+                if variant.endswith("medium"):
+                    return V5_MEDIUM if version == "5" else None
+                return prefix + variant
+    return None
+
+
+def reference_available(caps, family, action):
+    return bool(caps.get(family)) and (action in ("generate", "img2img") or
+            (action == "infill" and family == "precise" and caps.get("precise_infill", False)))
+
+
+def precise_caption(ref, model):
+    kind = ref["kind"]
+    if model.startswith("nai-diffusion-5-"):
+        if kind == "character" and ref.get("same_outfit", False):
+            return "character_mainoutfit"
+        if kind == "character&style" and not ref.get("same_outfit", True):
+            return "character&style_anyoutfit"
+    return kind
 
 
 def capabilities(model):
@@ -51,7 +108,7 @@ def default_options():
                 width=832, height=1216, steps=23, scale=7.0, sampler="k_euler_ancestral",
                 noise_schedule="karras", seed=-1, n_samples=1, cfg_rescale=0.0,
                 strength=0.7, noise=0.0, quality_preset="standard", uc_preset="heavy",
-                image_path="", mask_path="", characters=[], references=[], reference_mode="vibe", stream=False, timeout=90,
+                image_path="", mask_path="", characters=[], references=[], reference_mode="precise", stream=False, timeout=90,
                 transparent_background=False, straight_alpha=True, variety_boost=False,
                 color_correct=False, add_original_image=True, inpaint_strength=1.0,
                 normalize_reference_strength_multiple=True,
@@ -78,9 +135,12 @@ def director_size(width, height):
     return width, height
 
 
-def reference_defaults(model, kind="vibe"):
+def reference_defaults(model, kind=None):
     """Defaults for new cards, without changing existing or imported references."""
-    return dict(kind=kind, enabled=True, strength=0.6 if kind == "vibe" else 1.0,
+    if kind is None:
+        kind = "character&style" if model.startswith("nai-diffusion-5-") else "vibe"
+    return dict(kind=kind, enabled=True, same_outfit=kind == "character&style",
+                strength=0.6 if kind == "vibe" else 1.0,
                 fidelity=1.0, information_extracted=0.7 if kind == "vibe"
                 and model == "nai-diffusion-4-5-full" else 1.0)
 
@@ -160,6 +220,9 @@ def validate_options(options):
                 o["emotion"] = _text(o["emotion"], "表情", 128)
         return o
     c = capabilities(o["model"])
+    if c["medium"]:
+        o.update(MEDIUM_FIXED)
+        o["negative_prompt"] = ""
     if o["dataset_mode"] not in DATASET_MODES:
         raise ValueError("数据集模式必须是 Anime 或 Furry")
     for key, name in (("prompt", "提示词"), ("negative_prompt", "负面提示词")):
@@ -234,7 +297,7 @@ def validate_options(options):
             # and coordinates do not constrain the current model's request.
             continue
         ch["prompt"] = _text(ch.get("prompt", ""), "角色提示词")
-        ch["negative_prompt"] = _text(ch.get("negative_prompt", ""), "角色负面提示词")
+        ch["negative_prompt"] = "" if c["medium"] else _text(ch.get("negative_prompt", ""), "角色负面提示词")
         # Blank positive captions still reserve the matching negative/position
         # slot, as in an empty "Other" character card in the web editor.
         ch.setdefault("use_coords", False)
@@ -250,8 +313,8 @@ def validate_options(options):
         raise ValueError(f"当前模型最多支持 {c['max_characters']} 个启用角色")
     if len({ch["use_coords"] for ch in enabled_characters}) > 1:
         raise ValueError("角色定位为全局开关，请统一所有角色的定位设置")
-    if not isinstance(o["references"], list) or len(o["references"]) > 16:
-        raise ValueError("参考图最多 16 张")
+    if not isinstance(o["references"], list) or len(o["references"]) > MAX_REFERENCES:
+        raise ValueError(f"本地参考图列表最多 {MAX_REFERENCES} 项")
     kinds = set()
     for ref in o["references"]:
         if not isinstance(ref, dict):
@@ -260,15 +323,21 @@ def validate_options(options):
             raise ValueError("参考图启用状态无效")
         if not ref.get("enabled", True):
             continue
-        if ref.get("kind") not in ("vibe", "character", "style", "character&style"):
+        if ref.get("kind") not in ("vibe", "character", "style", "character&style", "costume"):
             raise ValueError("参考图类型无效")
         kind = "vibe" if ref["kind"] == "vibe" else "precise"
         kinds.add(kind)
-        if generation and not c[kind]:
-            raise ValueError("Vibe 和 Precise Reference 仅支持 V4.5，请显式切换模型")
+        if not reference_available(c, kind, o["action"]):
+            if o["action"] == "infill":
+                raise ValueError("局部重绘仅支持 V4.5 精确参考，请停用参考图或切换模型")
+            raise ValueError("Vibe 仅支持 V4.5，请切换为精确参考或停用参考图")
+        if ref["kind"] == "costume" and not c["outfit"]:
+            raise ValueError("服装参考仅支持 V5，请停用此图或更改参考内容")
+        if not isinstance(ref.get("same_outfit", False), bool):
+            raise ValueError("偏好相同服装必须为布尔值")
         ref["path"] = _text(ref.get("path", ""), "参考图路径", 32768)
         if not ref["path"]:
-            raise ValueError("参考图路径不能为空")
+            raise ValueError("参考图缺少图像，请连接上游图片，或移除空设置后添加本地参考图")
         defaults = reference_defaults(o["model"], ref["kind"])
         for key in ("strength", "fidelity", "information_extracted"):
             value = ref.get(key, defaults[key])
@@ -278,8 +347,6 @@ def validate_options(options):
                         else _finite(value, "参考图参数"))
     if len(kinds) > 1:
         raise ValueError("Precise Reference 与 Vibe Transfer 不能同时使用")
-    if o["action"] == "infill" and "vibe" in kinds:
-        raise ValueError("Vibe Transfer 不支持局部重绘")
     return o
 
 

@@ -24,7 +24,8 @@ import zipfile
 import requests
 from PIL import Image, ImageOps, UnidentifiedImageError
 
-from .catalog import capabilities, validate_options, active_references, director_size, DATASET_MODES
+from .catalog import (capabilities, validate_options, active_references, director_size,
+                      DATASET_MODES, precise_caption)
 from .prompts import build_prompts, resolve_options
 from . import task_records
 from .masks import upload_mask
@@ -265,7 +266,31 @@ def prepare_mask(path, original_size, target_size):
             return _png(prepared)
 
 
-def _precise_image(path):
+# The V5 client chooses the closest log aspect ratio from 97 one-megapixel
+# buckets. Each long side is a multiple of 64, capped at 4096.
+_V5_BUCKETS = sorted({pair for n in range(4, 65)
+                      for pair in ((n * 64, (256 // n) * 64), ((256 // n) * 64, n * 64))})
+
+
+def _v5_reference_size(width, height):
+    ratio = math.log(width / height)
+    return min(_V5_BUCKETS, key=lambda size: abs(ratio - math.log(size[0] / size[1])))
+
+
+def _precise_image(path, *, v5=False):
+    if v5:
+        with _open_image(path) as image:
+            width, height = _v5_reference_size(*image.size)
+            scale = max(width / image.width, height / image.height)
+            resized_w = max(width, math.floor(image.width * scale + .5))
+            resized_h = max(height, math.floor(image.height * scale + .5))
+            left, top = (resized_w - width) // 2, (resized_h - height) // 2
+            # Sample the center crop directly so panoramas don't allocate a
+            # potentially enormous intermediate. Preserve transparent pixels.
+            sx, sy = image.width / resized_w, image.height / resized_h
+            box = (left * sx, top * sy, min(image.width, (left + width) * sx),
+                   min(image.height, (top + height) * sy))
+            return _png(image.convert("RGBA").resize((width, height), Image.Resampling.LANCZOS, box))
     image = _rgba_or_rgb(_open_image(path), False, "black")
     ratio = image.width / image.height
     size = min(((1024, 1536), (1536, 1024), (1472, 1472)), key=lambda s: abs(s[0] / s[1] - ratio))
@@ -701,11 +726,22 @@ def run_image(snapshot, token, *, stop=None, on_preview=None, on_progress=None, 
                         strengths = [v / total_strength for v in strengths]
                     params["reference_strength_multiple"] = strengths
                 elif refs:
-                    params["director_reference_images"] = [_precise_image(r["path"]) for r in refs]
-                    params["director_reference_descriptions"] = [dict(caption=dict(base_caption=r["kind"], char_captions=[]), legacy_uc=False) for r in refs]
+                    v5 = capabilities(o["model"])["outfit"]
+                    images = params["director_reference_images"] = []
+                    encoded_size = _payload_size(request)
+                    for ref in refs:
+                        _check_stop(stop)
+                        images.append(_precise_image(ref["path"], v5=v5))
+                        encoded_size += len(images[-1])
+                        if encoded_size > MAX_RESPONSE:
+                            raise ValueError("请求数据超过 128 MiB，请减少参考图或输入尺寸")
+                    params["director_reference_descriptions"] = [
+                        dict(caption=dict(base_caption=precise_caption(r, o["model"]), char_captions=[]),
+                             legacy_uc=False) for r in refs]
                     params["director_reference_information_extracted"] = [r["information_extracted"] for r in refs]
                     params["director_reference_strength_values"] = [r["strength"] for r in refs]
-                    params["director_reference_secondary_strength_values"] = [1 - r["fidelity"] for r in refs]
+                    params["director_reference_secondary_strength_values"] = [
+                        0 if v5 else 1 - r["fidelity"] for r in refs]
                 endpoint = "/ai/generate-image-stream" if o["stream"] else "/ai/generate-image"
                 if o["stream"]:
                     params["stream"] = "sse"

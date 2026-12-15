@@ -15,7 +15,7 @@ from aetherloom_core.image_import import ImageDropFilter, import_mime
 from .styles import workspace_stylesheet as app_stylesheet, workspace_palette as palette
 from aetherloom_core.ui.design import CONTROL
 from aetherloom_core.ui.widgets import _ComboWheelBlocker
-from .catalog import reference_defaults
+from .catalog import MAX_REFERENCES, reference_defaults
 from .client import MAX_INPUT, MAX_PIXELS
 from .jobs import Job
 
@@ -275,8 +275,9 @@ def prepare_reference_image(path, directory):
 
 
 def _reference_slider(spin):
-    """Slider stays in the usual 0–1 range; numeric overrides are retained."""
+    """V5 strength uses 1 at the midpoint and 5 at the right endpoint."""
     slider = QtWidgets.QSlider(QtCore.Qt.Horizontal)
+    slider.v5_strength = False
     slider.setRange(0, 100)
     slider.setSingleStep(1)
     slider.setPageStep(5)
@@ -288,10 +289,22 @@ def _reference_slider(spin):
 
     def synchronize(value):
         with QtCore.QSignalBlocker(slider):
-            slider.setValue(round(max(0., min(1., value)) * 100))
+            if slider.v5_strength:
+                position = value * 100 if value <= 1 else 100 + (value - 1) * 25
+            else:
+                position = value * 100
+            slider.setValue(round(max(0., min(slider.maximum(), position))))
 
+    def update_spin(position):
+        if slider.v5_strength:
+            strength = position / 100 if position <= 100 else 1 + (position - 100) / 25
+            spin.setValue(math.floor(strength * 20 + .5) / 20)
+        else:
+            spin.setValue(position / 100.)
+
+    slider.sync_value = synchronize
     spin.valueChanged.connect(synchronize)
-    slider.valueChanged.connect(lambda value: spin.setValue(value / 100.))
+    slider.valueChanged.connect(update_spin)
     synchronize(spin.value())
     return slider
 
@@ -315,7 +328,8 @@ class _ReferenceCard(QtWidgets.QFrame):
         self._kind = str(value.get('kind', 'vibe'))
         self._precise_kind = (self._kind if self._kind != 'vibe' else
                               value.get('ui_precise_kind', 'character&style'))
-        if self._precise_kind not in ('character', 'style', 'character&style') and self._kind == 'vibe':
+        self._v5 = False
+        if self._precise_kind not in ('character', 'style', 'character&style', 'costume') and self._kind == 'vibe':
             self._precise_kind = 'character&style'
         self._family_information = {'vibe': 1., 'precise': 1.}
         saved_information = value.get('ui_family_information', {})
@@ -337,7 +351,7 @@ class _ReferenceCard(QtWidgets.QFrame):
         preview.setObjectName('novelaiReferencePreview')
         preview.installEventFilter(self)
         head.addWidget(preview)
-        title = QtWidgets.QLabel(Path(str(value.get('path', ''))).name or '参考图')
+        title = self.title = QtWidgets.QLabel(Path(str(value.get('path', ''))).name or '上游参考设置')
         title.setObjectName('novelaiCardTitle')
         title.setWordWrap(True)
         title.setMinimumWidth(0)
@@ -364,7 +378,8 @@ class _ReferenceCard(QtWidgets.QFrame):
         form.setHorizontalSpacing(10)
         form.setVerticalSpacing(8)
         self.kind = guard_wheel(QtWidgets.QComboBox())
-        for text, key in [('角色', 'character'), ('画风', 'style'), ('角色与画风', 'character&style')]:
+        for text, key in [('角色', 'character'), ('画风', 'style'), ('角色与画风', 'character&style'),
+                          ('服装', 'costume')]:
             self.kind.addItem(text, key)
         if self.kind.findData(self._precise_kind) < 0:
             self.kind.addItem(str(self._precise_kind), self._precise_kind)
@@ -372,6 +387,10 @@ class _ReferenceCard(QtWidgets.QFrame):
         self.kind.setCurrentIndex(self.kind.findData(self._precise_kind))
         self.kind_label = QtWidgets.QLabel('参考内容')
         form.addRow(self.kind_label, self.kind)
+        self.same_outfit = QtWidgets.QCheckBox('偏好相同服装')
+        self.same_outfit.setChecked(bool(value.get('same_outfit', self._precise_kind == 'character&style')))
+        self.same_outfit.toggled.connect(self.changed)
+        form.addRow(self.same_outfit)
         self.strength = decimal(-1_000_000, 1_000_000, float(value.get('strength', .6)), .01)
         self.strength.setToolTip('常用范围 0–1；可直接输入负值或大于 1 的数值。强度过高可能压制提示词。')
         form.addRow('强度', self.strength)
@@ -399,8 +418,13 @@ class _ReferenceCard(QtWidgets.QFrame):
         self.set_family('vibe' if self._kind == 'vibe' else 'precise', emit=False)
         self._enabled_changed(self.enabled.isChecked(), emit=False)
 
+    def set_slot_label(self, label):
+        self.title.setText(label)
+        self.title.setToolTip('仅使用此处的参数，图像由上游连接提供。')
+        self.preview.hide()
+
     def _thumbnail_visible(self):
-        return (self.isVisible() and self.preview.isVisible()
+        return (bool(self._raw.get('path')) and self.isVisible() and self.preview.isVisible()
                 and not self.preview.visibleRegion().isEmpty())
 
     def _ensure_thumbnail(self):
@@ -461,7 +485,25 @@ class _ReferenceCard(QtWidgets.QFrame):
         self._precise_kind = self.kind.currentData()
         if self._kind != 'vibe':
             self._kind = self._precise_kind
+        with QtCore.QSignalBlocker(self.same_outfit):
+            self.same_outfit.setChecked(self._precise_kind == 'character&style')
+        self.set_v5(self._v5)
         self.changed.emit()
+
+    def set_v5(self, enabled):
+        self._v5 = enabled
+        self.kind.model().item(self.kind.findData('costume')).setEnabled(enabled)
+        precise = self._kind != 'vibe'
+        self.same_outfit.setVisible(enabled and self._kind in ('character', 'character&style'))
+        for widget in (self.fidelity, self.fidelity_label, self.fidelity_slider):
+            widget.setVisible(precise and not enabled)
+        self.strength_slider.v5_strength = enabled and precise
+        with QtCore.QSignalBlocker(self.strength_slider):
+            self.strength_slider.setMaximum(200 if enabled and precise else 100)
+            self.strength_slider.setSingleStep(1)
+        self.strength_slider.sync_value(self.strength.value())
+        self.strength.setToolTip('滑动范围 0–5，中点为 1。可直接输入负值或更高强度。'
+                                 if enabled and precise else '常用范围 0–1，可直接输入负值或更高强度。')
 
     def set_family(self, family, emit=True):
         previous = 'vibe' if self._kind == 'vibe' else 'precise'
@@ -474,9 +516,7 @@ class _ReferenceCard(QtWidgets.QFrame):
         self._kind = 'vibe' if vibe else self._precise_kind
         self.kind.setVisible(not vibe)
         self.kind_label.setVisible(not vibe)
-        self.fidelity.setVisible(not vibe)
-        self.fidelity_label.setVisible(not vibe)
-        self.fidelity_slider.setVisible(not vibe)
+        self.set_v5(self._v5)
         self.information.setVisible(vibe)
         self.information_label.setVisible(vibe)
         self.information_slider.setVisible(vibe)
@@ -490,6 +530,7 @@ class _ReferenceCard(QtWidgets.QFrame):
         family_information = dict(self._family_information)
         family_information['vibe' if self._kind == 'vibe' else 'precise'] = self.information.value()
         value.update(kind=self._kind, strength=self.strength.value(),
+                     same_outfit=self.same_outfit.isChecked(),
                      fidelity=self.fidelity.value(),
                      information_extracted=self.information.value(), enabled=self.enabled.isChecked(),
                      ui_precise_kind=self._precise_kind,
@@ -507,6 +548,7 @@ class ReferencesEditor(QtWidgets.QWidget):
         self.setObjectName('novelaiReferences')
         self.setAttribute(QtCore.Qt.WA_StyledBackground, True)
         self._cards = []
+        self._connected = False
         self._loading = False
         self._caps = {}
         self._model = ""
@@ -553,7 +595,20 @@ class ReferencesEditor(QtWidgets.QWidget):
         self._update_hint()
         self.apply_theme('dark')
 
+    def set_connected(self):
+        """In a canvas, edit ordered overrides without requiring local files."""
+        self._connected = True
+        self.paste_button.hide()
+        self.empty.setText('上游图片按顺序套用启用的设置。未配置的图片使用默认值。')
+        self._update_hint()
+
     def _choose(self):
+        if self._connected:
+            if len(self._cards) < MAX_REFERENCES and self.add_button.isEnabled():
+                kind = 'vibe' if self.family.currentData() == 'vibe' else 'character&style'
+                self._add_card(reference_defaults(self._model, kind))
+                self._card_changed()
+            return
         paths, _ = QtWidgets.QFileDialog.getOpenFileNames(
             self, '选择参考图', '', '图像 (*.png *.jpg *.jpeg *.webp *.bmp *.gif *.tif *.tiff);;所有文件 (*)')
         if paths:
@@ -564,7 +619,7 @@ class ReferencesEditor(QtWidgets.QWidget):
             QtWidgets.QMessageBox.information(self, '粘贴图像', '剪贴板中没有可导入的图像。')
 
     def add_paths(self, paths):
-        if not self.isEnabled():
+        if self._connected or not self.isEnabled():
             return
         rejected, added = [], 0
         family = self.family.currentData()
@@ -572,8 +627,8 @@ class ReferencesEditor(QtWidgets.QWidget):
             QtWidgets.QMessageBox.information(self, '参考图', '当前模型或模式不支持此参考方式，请先切换。')
             return
         for path in paths:
-            if len(self._cards) >= 16:
-                QtWidgets.QMessageBox.information(self, '参考图数量', '每次最多使用 16 张参考图。')
+            if len(self._cards) >= MAX_REFERENCES:
+                QtWidgets.QMessageBox.information(self, '参考图数量', f'本地最多保留 {MAX_REFERENCES} 张参考图。')
                 break
             try:
                 from aetherloom_core.paths import current_dir
@@ -593,6 +648,7 @@ class ReferencesEditor(QtWidgets.QWidget):
 
     def _add_card(self, value):
         card = _ReferenceCard(value, self)
+        card.set_v5(bool(self._caps.get('outfit')))
         card.changed.connect(self._card_changed)
         card.remove_requested.connect(self._remove)
         self._cards.append(card)
@@ -625,6 +681,7 @@ class ReferencesEditor(QtWidgets.QWidget):
         card.hide()
         card.deleteLater()
         self._synchronize_family()
+        self._select_available_family()
         self._update_hint()
         self.changed.emit()
 
@@ -647,35 +704,65 @@ class ReferencesEditor(QtWidgets.QWidget):
         active_count = sum(card.enabled.isChecked() for card in self._cards)
         text = ('首次编码或修改提取信息量可能消耗 Anlas；相同设置的编码会缓存。'
                 if family == 'vibe' else
-                '每张参考图每次生成额外消耗 5 Anlas；多张角色参考会融合角色特征。')
+                '每张参考图每张结果另收 5 Anlas。多张角色参考会融合角色特征。')
         if family == 'vibe' and active_count > 4:
             text += ' 超过 4 张的部分另有生成费用。'
-        text += ' Vibe 与精确参考不能同时启用。'
+        if self._caps.get('vibe'):
+            text += ' Vibe 与精确参考不能同时启用。'
+        invalid_outfit = not self._caps.get('outfit') and any(
+            card.enabled.isChecked() and card._kind == 'costume' for card in self._cards)
         if family == 'mixed':
             text = '当前设置混用了 Vibe 和精确参考，请选择一种参考模式后再生成。'
+        elif invalid_outfit:
+            text = '服装参考仅支持 V5。请更改类型或停用该参考图。'
         elif not available:
             text = '当前模型或模式不支持此参考方式。已保留参考图；请切换模型或移除参考图。'
         self.hint.setText(text)
         self.family.setToolTip("切换模式会应用到全部参考图；单张停用可保留其设置。")
-        set_tone(self.hint, 'warning' if family == 'mixed' or not available else 'muted')
+        set_tone(self.hint, 'warning' if family == 'mixed' or not available or invalid_outfit else 'muted')
         self.normalize_strength.setVisible(family == 'vibe')
         self.normalize_strength.setEnabled(available)
         self.empty.setVisible(not self._cards)
-        can_add = available and family != 'mixed' and len(self._cards) < 16
+        can_add = available and family != 'mixed' and len(self._cards) < MAX_REFERENCES
         self.add_button.setEnabled(can_add)
         self.paste_button.setEnabled(can_add)
-        self.add_button.setText(f"添加参考图 · {len(self._cards)}/16" if self._cards else "添加参考图")
+        self.add_button.setText(f"添加参考图 · 已启用 {active_count} 张" if self._cards else "添加参考图")
+        if self._connected:
+            self.add_button.setText(f'添加上游参考设置 · 已启用 {active_count} 项')
+            self.hint.setText('按启用顺序匹配上游图片，多余图片使用默认设置。' + text)
+            index = 0
+            for card in self._cards:
+                index += int(card.enabled.isChecked())
+                card.set_slot_label(f'上游图片 {index}' if card.enabled.isChecked() else '已停用的设置')
 
     def set_capabilities(self, capabilities, model=None):
         self._caps = dict(capabilities or {})
         if model is not None:
             self._model = str(model)
+        for card in self._cards:
+            card.set_v5(bool(self._caps.get('outfit')))
+        self._select_available_family()
         for index in range(self.family.count()):
             item = self.family.model().item(index)
             family = self.family.itemData(index)
             if item is not None:
                 item.setEnabled(self._caps.get(family, True))
         self._update_hint()
+
+    def _select_available_family(self):
+        if self._cards or self._caps.get(self.family.currentData()):
+            return
+        for family in ('precise', 'vibe'):
+            if self._caps.get(family):
+                with QtCore.QSignalBlocker(self.family):
+                    self.family.setCurrentIndex(self.family.findData(family))
+                return
+
+    def card_count(self):
+        return len(self._cards)
+
+    def active_precise_count(self):
+        return sum(card.enabled.isChecked() and card._kind != 'vibe' for card in self._cards)
 
     def value(self):
         return [card.value() for card in self._cards]
@@ -704,6 +791,7 @@ class ReferencesEditor(QtWidgets.QWidget):
                 if isinstance(value, dict):
                     self._add_card(value)
             self._synchronize_family()
+            self._select_available_family()
             self._update_hint()
         finally:
             self._loading = False

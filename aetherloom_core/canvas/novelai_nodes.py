@@ -95,6 +95,9 @@ def local_options(node):
     kind = node['kind']
     options = default_params(kind)['options']
     options.update(copy.deepcopy(node.get('params', {}).get('options', {})))
+    options['model'] = catalog.model_from_metadata(options['model']) or options['model']
+    if options['model'] == catalog.V5_MEDIUM:
+        options.update(catalog.MEDIUM_FIXED)
     options['action'] = KIND_ACTIONS[kind]
     options['enhancement'] = kind == 'novelai_enhance'
     if kind != 'novelai_enhance':
@@ -165,7 +168,11 @@ def _media_paths(value, *, mask=False, single=False):
 
 def _wired_references(options, paths):
     templates = catalog.active_references(options)
-    kind = 'vibe' if options.get('reference_mode', 'vibe') == 'vibe' else 'character&style'
+    # Old V5 nodes defaulted to Vibe even though V5 has no Vibe support.
+    vibe = options.get('reference_mode') == 'vibe' and catalog.capabilities(options['model'])['vibe']
+    if templates:
+        vibe = templates[0].get('kind') == 'vibe'
+    kind = 'vibe' if vibe else 'character&style'
     refs = []
     for index, path in enumerate(paths):
         reference = (copy.deepcopy(templates[index]) if index < len(templates)
@@ -183,6 +190,8 @@ def prepare_options(node, batch=None):
     batch = {} if batch is None else batch
     if not isinstance(batch, dict) or any(key not in ports for key in batch):
         raise ValueError('NovelAI 输入端口无效')
+    if options['model'] == catalog.V5_MEDIUM and ('negative' in batch or 'steps' in batch):
+        raise ValueError('V5 Full Medium 固定步数和负面预设，请断开步数和负面输入，或切换为 High')
     for key, value in batch.items():
         if not isinstance(value, dict):
             raise ValueError('NovelAI 输入结果格式错误：' + key)

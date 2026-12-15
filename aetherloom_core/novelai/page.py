@@ -424,6 +424,7 @@ class NovelAIPage(QtWidgets.QWidget):
         self.task_count.setObjectName('novelaiTaskCount')
         self.task_count.setRange(1, 10)
         self.task_count.setValue(1)
+        self.task_count.valueChanged.connect(lambda: self._billing_timer.start(120))
         self.task_count.setPrefix('任务 × ')
         self.task_count.setAccessibleName('一次提交任务数量')
         self.task_count.setToolTip('一次加入 1–10 个独立任务；每个任务的出图张数由绘图参数决定。')
@@ -504,7 +505,7 @@ class NovelAIPage(QtWidgets.QWidget):
     def _apply_settings(self, options):
         if not isinstance(options, dict):
             raise ValueError('参数必须是 JSON 对象。')
-        for name, maximum in (('characters', catalog.MAX_STORED_CHARACTERS), ('references', 16)):
+        for name, maximum in (('characters', catalog.MAX_STORED_CHARACTERS), ('references', catalog.MAX_REFERENCES)):
             values = options.get(name, [])
             if not isinstance(values, list) or len(values) > maximum or any(not isinstance(v, dict) for v in values):
                 raise ValueError(f'{name} 格式无效或超过 {maximum} 项。')
@@ -554,8 +555,15 @@ class NovelAIPage(QtWidgets.QWidget):
         if self._closing or not hasattr(self, 'billing_hint'):
             return
         keys = tokens_for(self.owner)
-        self.billing_hint.setText(f'自动轮试 · {len(keys)} 个密钥' if keys else '请配置连接密钥')
-        self.billing_hint.setToolTip('仅队首按连接顺序轮试密钥；请求被接受后，下一项才提交。已接受的任务可并行接收结果。')
+        hint = f'自动轮试 · {len(keys)} 个密钥' if keys else '请配置连接密钥'
+        tip = '仅队首按连接顺序轮试密钥；请求被接受后，下一项才提交。已接受的任务可并行接收结果。'
+        count = self.controls.references.active_precise_count()
+        if count and catalog.reference_available(self.controls._caps, 'precise', self.controls.action.currentData()):
+            images = self.controls._fields['n_samples'].value() * self.task_count.value()
+            hint = f'参考图 +{count * images * 5} Anlas'
+            tip = f'{count} 张精确参考 × {images} 张结果 × 5 Anlas，仅为附加费。\n' + tip
+        self.billing_hint.setText(hint)
+        self.billing_hint.setToolTip(tip)
         self.account_btn.setToolTip(f'管理 {len(keys)} 个密钥，查看全部账户与额度')
         self.account_strip.setToolTip('主页仅显示首个密钥的账户额度；连接设置可查看全部账户。')
 
@@ -673,10 +681,7 @@ class NovelAIPage(QtWidgets.QWidget):
             action = self.controls.action.currentData()
             reference_caps = {}
             for family in ('vibe', 'precise'):
-                allowed = bool(caps.get(family)) and action in ('generate', 'img2img', 'infill')
-                if family == 'vibe' and action == 'infill':
-                    allowed = False
-                reference_caps[family] = allowed
+                reference_caps[family] = catalog.reference_available(caps, family, action)
                 reference_caps[family + '_reason'] = ('请先选择 V4.5 模型' if not caps.get(family) else
                     '当前模式不支持此参考方式，请先切换为文生图或图生图')
             from .import_dialog import ImageImportDialog
@@ -693,7 +698,10 @@ class NovelAIPage(QtWidgets.QWidget):
                 self._import_references([path, *additional_paths], dialog.result_action)
                 return
             options = self._options()
-            options.update(dialog.selected_options())
+            selected = dialog.selected_options()
+            if selected.get('model') == catalog.V5_MEDIUM and options.get('model') != catalog.V5_MEDIUM:
+                options['high_effort_settings'] = {key: options[key] for key in catalog.MEDIUM_FIXED}
+            options.update(selected)
             self._apply_settings(options)
             self._refresh_input_label()
             self.status_message('已导入选中的图片参数；当前底图与参考图保持不变。')
@@ -1261,7 +1269,9 @@ class NovelAIPage(QtWidgets.QWidget):
             options['characters'] = characters
         self._apply_settings(options)
         self._refresh_input_label()
-        message = '已复用实际提示词；模型、尺寸、种子和输入素材保持不变，自动质量与负面预设已关闭。'
+        message = ('已复用实际提示词，Medium 仍使用固定负面预设。'
+                   if options.get('model') == catalog.V5_MEDIUM else
+                   '已复用实际提示词，模型、尺寸、种子和输入素材保持不变，自动质量与负面预设已关闭。')
         if reset_positions:
             message += ' 新启用角色中不适用于当前模型的位置已设为居中。'
         self.status_message(message)

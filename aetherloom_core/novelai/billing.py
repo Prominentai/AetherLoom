@@ -124,7 +124,7 @@ def estimate(snapshot, account_evidence=None, input_size=None, *, now=None):
     if pixels > FREE_PIXELS:
         reasons.append(f"请求 {options['width']} × {options['height']}，面积超过 1,048,576 像素免费上限")
     if precise:
-        extras = f'Precise Reference 按 {len(precise)} 张参考图、每张结果另收参考费用。'
+        extras = f'精确参考附加费 {len(precise)} × {options["n_samples"]} × 5 = {len(precise) * options["n_samples"] * 5} Anlas。'
     elif len(vibe) > 4:
         extras += '超过 4 张 Vibe 的部分另有每次生成附加费。'
     if reasons:

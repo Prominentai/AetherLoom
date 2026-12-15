@@ -477,6 +477,9 @@ class _CharacterCard(QtWidgets.QFrame):
         self._update_position_display()
 
     def set_capabilities(self, caps):
+        if caps.get('medium'):
+            self.prompt_tabs.setCurrentIndex(0)
+        self.prompt_tabs.setTabEnabled(1, not caps.get('medium'))
         free_coordinates = bool(caps.get('free_coordinates', False))
         if free_coordinates != self._free_coordinates:
             for stack, free, grid in self.coordinates.values():
@@ -657,6 +660,7 @@ class DrawingControls(QtWidgets.QWidget):
         self._mode = 'dark'
         self._position_editing = False
         self._raw = {}
+        self._high_fields = None
         self._fields = {}
         self._field_rows = {}
         self._characters = []
@@ -720,6 +724,11 @@ class DrawingControls(QtWidgets.QWidget):
             [(entry['name'].removeprefix('NAI Diffusion '), entry['id']) for entry in catalog.MODELS]))
         for index, entry in enumerate(catalog.MODELS):
             self.model.setItemData(index, entry['name'], QtCore.Qt.ToolTipRole)
+            if entry['id'] == catalog.V5_MEDIUM:
+                self.model.setItemText(index, 'V5 Full · 低消耗 Medium')
+                self.model.setItemData(index, 'Medium 固定 14 步，默认设置下约节省 42% 基础消耗。', QtCore.Qt.ToolTipRole)
+            elif entry['id'] == 'nai-diffusion-5-full':
+                self.model.setItemText(index, 'V5 Full · High')
         self.model.setMinimumWidth(0)
         self.model.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Fixed)
         self.dataset_mode = self._register('dataset_mode', _combo([('Anime', 'anime'), ('Furry', 'furry')]))
@@ -748,6 +757,8 @@ class DrawingControls(QtWidgets.QWidget):
                 (self.prompt, '提示词', '质量预设', 'quality_preset'),
                 (self.negative_prompt, '不期望内容', '负面预设', 'uc_preset')):
             prompt_page = QtWidgets.QWidget()
+            if preset_key == 'uc_preset':
+                self.negative_page = prompt_page
             prompt_layout = QtWidgets.QVBoxLayout(prompt_page)
             prompt_layout.setContentsMargins(0, 0, 0, 0)
             prompt_layout.setSpacing(6)
@@ -992,7 +1003,8 @@ class DrawingControls(QtWidgets.QWidget):
 
     def active_prompt_editor(self):
         from PyQt5 import sip
-        if self._active_prompt is not None and not sip.isdeleted(self._active_prompt):
+        if (self._active_prompt is not None and not sip.isdeleted(self._active_prompt)
+                and self._active_prompt.isEnabled()):
             return self._active_prompt
         return self.prompt
 
@@ -1288,12 +1300,32 @@ class DrawingControls(QtWidgets.QWidget):
         self._emit_changed()
 
     def _references_changed(self):
-        count = len(self.references.value())
+        count = self.references.card_count()
         self.tabs.setTabText(2, f'参考图 {count}' if count else '参考图')
         self._emit_changed()
 
     def _model_changed(self, *_):
-        self._dependent_changed(self._capabilities_changed)
+        def switch():
+            if self.model.currentData() == self._catalog.V5_MEDIUM:
+                values = self.settings()
+                self._high_fields = {key: values[key] for key in self._catalog.MEDIUM_FIXED}
+                self._set_effort_fields(self._catalog.MEDIUM_FIXED)
+            elif self._caps.get('medium'):
+                self._set_effort_fields(self._high_fields or self._catalog.default_options())
+                self._high_fields = None
+            self._capabilities_changed()
+        self._dependent_changed(switch)
+
+    def _set_effort_fields(self, values):
+        for key in self._catalog.MEDIUM_FIXED:
+            widget = self._fields[key]
+            with QtCore.QSignalBlocker(widget):
+                if isinstance(widget, QtWidgets.QComboBox):
+                    _select(widget, values[key])
+                elif isinstance(widget, QtWidgets.QCheckBox):
+                    widget.setChecked(values[key])
+                else:
+                    widget.setValue(values[key])
 
     def _dependent_changed(self, refresh):
         # Snapshots and UI state must agree at the public changed signal. Nested
@@ -1378,9 +1410,12 @@ class DrawingControls(QtWidgets.QWidget):
         self.model.setEnabled(editing and generation)
         self.dataset_mode.setEnabled(editing and generation)
         self._show_field('model', generation)
+        medium = caps.get('medium', False)
+        self.negative_page.setVisible(not medium)
         for key in ('prompt', 'negative_prompt', 'quality_preset', 'uc_preset', 'width',
                     'height', 'steps', 'scale', 'seed', 'n_samples', 'sampler', 'cfg_rescale'):
-            self._fields[key].setEnabled(editing and generation)
+            fixed = medium and key in ('negative_prompt', 'steps', 'sampler', 'cfg_rescale', 'uc_preset')
+            self._fields[key].setEnabled(editing and generation and not fixed)
         for key, capability in [('noise_schedule', 'noise_schedule'), ('variety_boost', 'variety_boost'),
                                 ('stream', 'stream'), ('transparent_background', 'transparency'),
                                 ('straight_alpha', 'transparency')]:
@@ -1446,25 +1481,23 @@ class DrawingControls(QtWidgets.QWidget):
             method_widget.model().item(pixel_snap_index).setEnabled(False)
 
         reference_caps = dict(caps)
-        if tool_mode:
-            reference_caps['vibe'] = reference_caps['precise'] = False
-        if action == 'infill':
-            reference_caps['vibe'] = False
+        for family in ('vibe', 'precise'):
+            reference_caps[family] = self._catalog.reference_available(caps, family, action)
         self.references.set_capabilities(reference_caps, self.model.currentData())
         mode = self.position_mode.mode()
         placement = ('AI 自动定位' if mode is False else
                      ('手动自由定位' if caps.get('free_coordinates') else '手动网格定位') if mode is True
                      else '角色定位待统一')
         features = [placement]
-        if caps.get('vibe'):
+        if reference_caps['vibe']:
             features.append('Vibe')
-        if caps.get('precise'):
+        if reference_caps['precise']:
             features.append('精确参考')
         text = ' · '.join(features)
         unsupported_action = generation and action != 'generate' and not caps.get(action, False)
         if unsupported_action:
             text = '此模型不支持当前模式。请切换模型或生成模式。'
-        elif not caps.get('vibe') and not caps.get('precise'):
+        elif not reference_caps['vibe'] and not reference_caps['precise']:
             text += ' · 不支持参考图'
         incompatible = []
         if generation:
@@ -1491,8 +1524,14 @@ class DrawingControls(QtWidgets.QWidget):
             if action == 'augment' and method == 'pixel-snap':
                 incompatible.append('像素对齐暂不支持')
                 text = notes['pixel-snap']
+        if medium and generation:
+            text = ('Medium 固定 14 步、Euler Ancestral 和完整负面预设，停用自定义负面词与 CFG Rescale。'
+                    '默认设置下基础消耗约降低 42%，参考图另计。' + (' ' + text if incompatible else ''))
+        if generation and action == 'infill' and not reference_caps['precise']:
+            text += ' V5 局部重绘不支持精确参考。'
         self.capability_note.setText(text)
-        self.capability_note.setVisible(bool(incompatible or tool_mode or unsupported_action))
+        self.capability_note.setVisible(bool(incompatible or tool_mode or unsupported_action or medium
+                                             or (action == 'infill' and not reference_caps['precise'])))
         self.model.setToolTip(text)
         set_tone(self.capability_note, 'warning' if incompatible or unsupported_action else 'muted')
         self._sync_quick_settings()
@@ -1521,6 +1560,9 @@ class DrawingControls(QtWidgets.QWidget):
         result['character_position_mode'] = {False: 'auto', True: 'manual', None: 'mixed'}[self.position_mode.mode()]
         result['references'] = self.references.value()
         result['reference_mode'] = self.references.family.currentData()
+        # Canvas inspectors can be recreated after every edit. Keep the High
+        # draft local to this editor/node and never include it in the POST.
+        result['high_effort_settings'] = deepcopy(self._high_fields)
         return result
 
     def set_settings(self, settings):
@@ -1529,6 +1571,24 @@ class DrawingControls(QtWidgets.QWidget):
         self._character_focus_target = None
         merged = deepcopy(self._catalog.default_options())
         merged.update(deepcopy(settings or {}))
+        self._high_fields = None
+        model = self._catalog.model_from_metadata(merged['model'], merged.get('model_name'),
+                                                  merged.get('Source'), merged.get('model_hash'))
+        if model:
+            merged['model'] = model
+        elif merged['model'] in ('NovelAI Diffusion V5', 'NovelAI Diffusion V4.5'):
+            merged['model'] = self.model.currentData() or self._catalog.MODELS[0]['id']
+        if model == self._catalog.V5_MEDIUM:
+            saved = merged.get('high_effort_settings')
+            if isinstance(saved, dict):
+                candidate = {key: saved[key] for key in self._catalog.MEDIUM_FIXED if key in saved}
+                try:
+                    normalized = self._catalog.validate_options(candidate)
+                except (TypeError, ValueError, OverflowError):
+                    pass
+                else:
+                    self._high_fields = {key: normalized[key] for key in self._catalog.MEDIUM_FIXED}
+            merged.update(self._catalog.MEDIUM_FIXED)
         if (isinstance(settings, dict) and settings.get('action') == 'augment'
                 and 'tool_prompt' not in settings):
             merged['tool_prompt'] = str(settings.get('prompt', '') or '')

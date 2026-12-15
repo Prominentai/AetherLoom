@@ -309,9 +309,16 @@ def build_inline(inspector, node, doc_id, edges):
         row = QtWidgets.QHBoxLayout();row.addWidget(label, 1)
         count = len(values.get('references') or [])
         button = QtWidgets.QToolButton();button.setText(f'{count} 张 · 设置' if count else '添加参考图')
-        button.setEnabled('references' not in inspector.connected_inputs)
+        if 'references' in inspector.connected_inputs:
+            button.setText('按顺序设置参考图')
         button.setToolTip('在参数分页设置 Vibe / 精确参考；连接 Batch 时一次请求使用多张参考图。')
         button.clicked.connect(lambda: _open_details(inspector, section='references'));row.addWidget(button);inspector.form.addLayout(row)
+    if values['model'] == catalog.V5_MEDIUM:
+        for field in ('steps', 'negative', 'sampler'):
+            if field in inspector.novelai_fields:
+                widget = inspector.novelai_fields[field]
+                widget.setEnabled(False)
+                widget.setToolTip('低消耗模式固定 14 步、Euler Ancestral 和完整负面预设。')
     if node['kind'] not in ('novelai_upscale', 'novelai_augment'):
         row = QtWidgets.QHBoxLayout();row.setSpacing(4)
         stream = QtWidgets.QCheckBox('实时预览');stream.setChecked(bool(values.get('stream')))
@@ -410,11 +417,12 @@ def build(inspector, node, doc_id, edges):
                 back.setToolTip('回退文本记录');forward.setToolTip('前进文本记录')
                 PromptHistory(editor, back, forward, inspector.histories.setdefault(identity, []))
     connected = inspector.connected_inputs
+    if 'references' in connected:
+        controls.references.set_connected()
     def guard_connections():
         for port, field in [('prompt', 'tool_prompt' if node['kind'] == 'novelai_augment' else 'prompt'),
                              ('negative', 'negative_prompt')] + [(key, key) for key in _SCALARS]:
             if port in connected and field in controls._fields:controls._fields[field].setEnabled(False)
-        if 'references' in connected:controls.references.setEnabled(False)
         controls._show_field('action', False)
     guard_connections()
     baseline = [controls.settings()]

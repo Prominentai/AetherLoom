@@ -118,7 +118,7 @@ class ImageImportDialog(QtWidgets.QDialog):
         choices = (
             ('image', '作为底图', '用这张图片开始图生图，继续调整或重绘。'),
             ('vibe', '作为 Vibe 参考图', '借用画风、色彩和氛围，添加到参考图面板。'),
-            ('precise', '作为 Precise 参考图', '用于更精确的人物或画风参考，添加后可调整类型。'),
+            ('precise', '作为 Precise 参考图', '逐张设置角色、画风或两者。V5 还支持服装参考。'),
             ('parameters', '读取生成参数', '选择要导入的提示词、生成设置和种子。'
              if self._has_parameters else '图片没有可读取的 NovelAI 生成参数。'),
         )
@@ -161,7 +161,7 @@ class ImageImportDialog(QtWidgets.QDialog):
         names = {item['id']: item['name'] for item in MODELS}
         model = self._options.get('model', '')
         model = model if isinstance(model, str) else ''
-        summary = names.get(model, model)[:180]
+        summary = names.get(model, model)[:180] or '模型无法确定，保留当前选择'
         if self._options.get('width') and self._options.get('height'):
             summary += (' · ' if summary else '') + f"{self._options['width']} × {self._options['height']}"
         if summary:

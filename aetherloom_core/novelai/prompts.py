@@ -110,7 +110,7 @@ def build_prompts(options):
     negative = _join(preset, base_negative)
     # Full models prepend this UC guard only while a UC preset is selected and
     # the actual positive prompt has not explicitly requested that tag.
-    if model.endswith("-full") and preset and "nsfw" not in base_positive.lower():
+    if model.endswith(("-full", "-full-medium")) and preset and "nsfw" not in base_positive.lower():
         negative = _join("nsfw", negative)
     use_coords = bool(characters and characters[0]["use_coords"])
     pos_chars, neg_chars = [], []

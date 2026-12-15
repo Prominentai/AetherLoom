@@ -9,7 +9,7 @@ import uuid
 from pathlib import Path
 
 from PIL import Image
-from .catalog import default_options
+from .catalog import MEDIUM_FIXED, default_options, model_from_metadata
 
 MAX_JSON = 12 * 1024 * 1024
 MAX_IMAGES = 500
@@ -22,7 +22,7 @@ PUBLIC_FIELDS = set(default_options()) | {
     'timeout', 'stream', 'straight_alpha', 'transparent', 'variety', 'skip_cfg_above_sigma',
     'dynamic_thresholding', 'sm', 'sm_dyn', 'color_correct', 'req_type', 'defry',
     'extra_noise_seed', 'upscale', 'params_version', 'prefer_brownian', 'normalize_reference_strengths',
-    'chunks', 'focused', 'focus_padding', 'resolved_prompt', 'resolved_negative_prompt',
+    'chunks', 'focused', 'focus_padding', 'resolved_prompt', 'resolved_negative_prompt', 'high_effort_settings',
     'resolved_characters', 'resolved_negative_characters', 'request_seed', 'character_position_mode',
 }
 
@@ -234,6 +234,19 @@ def import_options(data, *, trusted_paths=False):
     if isinstance(data.get('settings'), dict):
         data = data['settings']
     result = public({key: value for key, value in data.items() if key in PUBLIC_FIELDS})
+    model = model_from_metadata(data.get('model'), data.get('model_name'),
+                                data.get('Source'), data.get('model_hash'))
+    if model:
+        result['model'] = model
+    if isinstance(result.get('high_effort_settings'), dict):
+        result['high_effort_settings'] = {key: value for key, value in result['high_effort_settings'].items()
+                                          if key in MEDIUM_FIXED and isinstance(value, (str, int, float))}
+    else:
+        result.pop('high_effort_settings', None)
+    if isinstance(result.get('stream'), str):
+        stream = result.pop('stream').lower()
+        if stream in ('sse', 'none', 'true', 'false'):
+            result['stream'] = stream in ('sse', 'true')
     for old, current in (('transparent', 'transparent_background'), ('variety', 'variety_boost'),
                          ('req_type', 'augment_method')):
         if current not in result and old in result:
@@ -284,12 +297,12 @@ def read_image_settings(path):
     result.setdefault('height', dimensions[1])
     result['prompt'] = str(data.get('prompt') or description or '')
     result['negative_prompt'] = str(data.get('uc') or data.get('negative_prompt') or '')
-    if data.get('model_name'):
-        result['model'] = str(data['model_name'])
-    elif 'V4.5' in str(source):
-        result['model'] = 'nai-diffusion-4-5-curated' if 'Curated' in str(source) else 'nai-diffusion-4-5-full'
-    elif 'V5' in str(source):
-        result['model'] = 'nai-diffusion-5-curated' if 'Curated' in str(source) else 'nai-diffusion-5-full'
+    model = model_from_metadata(data.get('model'), data.get('model_name'), source, data.get('model_hash'))
+    if model:
+        result['model'] = model
+    else:
+        # An ambiguous family name must not replace the currently selected model.
+        result.pop('model', None)
     positive = data.get('v4_prompt')
     negative = data.get('v4_negative_prompt')
     actual = data.get('actual_prompts')
