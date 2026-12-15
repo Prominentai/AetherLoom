@@ -16,6 +16,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import string
 import threading
 import tempfile
 import time
@@ -152,13 +153,18 @@ def _payload_size(value):
     return 32
 
 
+def _correlation_id():
+    """NovelAI requires six ASCII letters or digits, including on GET requests."""
+    return "".join(secrets.choice(string.ascii_letters + string.digits) for _ in range(6))
+
+
 def _request(session, method, url, token, *, payload=None, params=None,
              accept="application/json", timeout=(15, 90), stop=None,
              upload_plan=None, correlation=None):
     _check_stop(stop)
     if payload is not None and _payload_size(payload) > MAX_RESPONSE:
         raise ValueError("请求数据超过 128 MiB，请减少参考图或输入尺寸")
-    correlation = correlation or secrets.token_hex(6)
+    correlation = correlation or _correlation_id()
     try:
         # redirects are not followed: a paid POST must never be replayed.
         response = session.request(method, url, json=payload, params=params, stream=True,
@@ -776,7 +782,7 @@ def run_image(snapshot, token, *, stop=None, on_preview=None, on_progress=None, 
                 accept = "application/json" if o["action"] == "upscale" else "application/zip"
             _check_stop(stop)
             plan = UploadPlan(request, token) if generation else None
-            correlation = secrets.token_hex(6)
+            correlation = _correlation_id()
             # Only repair an explicitly refused POST. Retain the same seed,
             # resolved captions, frozen assets, correlation ID and account.
             for repair in (False, True):
