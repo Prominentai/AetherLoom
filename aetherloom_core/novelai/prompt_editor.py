@@ -21,13 +21,15 @@ class NovelAIPromptEdit(CompletionTextEdit):
         from .tag_popup import TagSuggestionsPopup
         self._popup.deleteLater()
         self._popup = TagSuggestionsPopup(self)
-        self._popup.itemClicked.connect(self._on_item_clicked)
+        self._popup.tagChosen.connect(self._on_tag_chosen)
         self._popup.dismissed.connect(self.dismiss_tags)
+        self._popup.localPageRequested.connect(self._change_local_page)
         self._suggestion_state = 'idle'
         self._candidate_prefix = None
         self._candidate_context = None
         self._online_tags = []
         self._local_tags = []
+        self._local_page = 0
         self._local_revision = 0
         self._local_state = 'ready'
         self._auto_height = auto_height
@@ -88,6 +90,7 @@ class NovelAIPromptEdit(CompletionTextEdit):
             self._online_tags = []
             self._suggestion_state = 'idle'
             self._local_tags = []
+            self._local_page = 0
             self._local_revision += 1
             self._local_state = 'ready'
             if options['local'] and 1 <= len(prefix.strip()) <= 200 and self._manager:
@@ -98,15 +101,18 @@ class NovelAIPromptEdit(CompletionTextEdit):
             self._online_tags = []
         if not options['local']:
             self._local_tags = []
+            self._local_page = 0
 
     def reset_tag_suggestions(self):
         self._manual_selection_context = None
+        self._edited_tag_context = None
         self._dismissed_prefix = None
         self._dismissed_context = None
         self._candidate_prefix = None
         self._candidate_context = None
         self._online_tags = []
         self._local_tags = []
+        self._local_page = 0
         self._local_revision += 1
         self._local_state = 'ready'
         self._suggestion_state = 'idle'
@@ -189,6 +195,8 @@ class NovelAIPromptEdit(CompletionTextEdit):
     def focusInEvent(self, event):
         super().focusInEvent(event)
         self.activated.emit(self)
+        if self._popup.isVisible() and self._popup_context_valid():
+            return
         self._refresh_candidates(self._get_prefix_before_cursor())
         self._render_suggestions()
         self._emit_prefix()
@@ -207,16 +215,30 @@ class NovelAIPromptEdit(CompletionTextEdit):
     def show_local_tags(self, tags, prefix, revision):
         if (self._can_suggest() and self._suggestion_options()['local'] and revision == self._local_revision
                 and prefix == self._get_prefix_before_cursor() and prefix != self._dismissed_prefix):
-            self._local_tags = [tag.strip().replace('_', ' ') for tag in tags
-                                if isinstance(tag, str) and tag.strip()][:10]
+            # Keep references to indexed words, formatting only the visible page.
+            self._local_tags = tags
+            self._local_page = 0
             self._local_state = 'ready' if self._local_tags else 'empty'
+            self._render_suggestions()
+
+    def _local_page_count(self):
+        size = self._popup.MAX_ITEMS
+        return (len(self._local_tags) + size - 1) // size
+
+    def _change_local_page(self, delta):
+        if (not self._can_suggest() or not self._popup.isVisible()
+                or not self._popup_context_valid() or not self._suggestion_options()['local']):
+            return
+        page = self._local_page + delta
+        if 0 <= page < self._local_page_count():
+            self._local_page = page
+            self._popup._activate('local')
             self._render_suggestions()
 
     def dismiss_tags(self):
         self._dismissed_prefix = self._get_prefix_before_cursor()
         self._dismissed_context = self._query_context()
-        self._manual_selection_context = None
-        self._hide_popup()
+        super()._cancel_suggestions()
 
     def _cancel_suggestions(self):
         # Shared outside-click/Escape handling also covers a still-pending query
@@ -240,6 +262,13 @@ class NovelAIPromptEdit(CompletionTextEdit):
         if self._ime_composing:
             super().keyPressEvent(event)
             return
+        if (self._popup.isVisible() and self._popup_context_valid()
+                and self._popup.active_source == 'local' and self._local_page_count() > 1
+                and event.modifiers() == QtCore.Qt.NoModifier
+                and event.key() in (QtCore.Qt.Key_PageUp, QtCore.Qt.Key_PageDown)):
+            self._change_local_page(-1 if event.key() == QtCore.Qt.Key_PageUp else 1)
+            event.accept()
+            return
         if (self._popup.isVisible() and event.modifiers() == QtCore.Qt.AltModifier
                 and event.key() in (QtCore.Qt.Key_Left, QtCore.Qt.Key_Right)):
             self._popup.switch_source(-1 if event.key() == QtCore.Qt.Key_Left else 1)
@@ -255,9 +284,15 @@ class NovelAIPromptEdit(CompletionTextEdit):
         super().keyPressEvent(event)
 
     def focusOutEvent(self, event):
+        if self._popup.has_pending_click():
+            super().focusOutEvent(event)
+            return
         self._dismissed_prefix = self._get_prefix_before_cursor()
         self._dismissed_context = self._query_context()
         self._manual_selection_context = None
+        self._local_tags = []
+        self._local_page = 0
+        self._candidate_context = None
         super().focusOutEvent(event)
 
     def _show_popup(self):
@@ -265,9 +300,14 @@ class NovelAIPromptEdit(CompletionTextEdit):
         if not self._can_suggest() or not prefix.strip() or prefix == self._dismissed_prefix:
             self._hide_popup()
             return
-        self._popup.set_suggestions(self._local_tags, self._online_tags, prefix,
+        size = self._popup.MAX_ITEMS
+        start = self._local_page * size
+        local = [tag.strip().replace('_', ' ') for tag in self._local_tags[start:start + size]
+                 if isinstance(tag, str) and tag.strip()]
+        self._popup.set_suggestions(local, self._online_tags, prefix,
                                    getattr(self.window(), '_theme_mode', 'dark'),
-                                   online_state=self._suggestion_state, local_state=self._local_state)
+                                   online_state=self._suggestion_state, local_state=self._local_state,
+                                   local_page=self._local_page, local_pages=self._local_page_count())
         self._popup.ensurePolished()
         below = self.mapToGlobal(self.rect().bottomLeft()) + QtCore.QPoint(0, 2)
         above = self.mapToGlobal(self.rect().topLeft())

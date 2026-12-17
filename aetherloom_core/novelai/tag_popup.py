@@ -1,7 +1,7 @@
 """Two independent, non-focus-stealing NovelAI tag suggestion columns."""
 from PyQt5 import QtCore, QtGui, QtWidgets
 
-from aetherloom_core.ui.completion_popup import contains_event_receiver
+from aetherloom_core.ui.completion_popup import COMPLETION_FLAGS, CompletionList, contains_event_receiver
 from .styles import workspace_palette
 
 
@@ -29,7 +29,7 @@ class _TagDelegate(QtWidgets.QStyledItemDelegate):
         painter.restore()
 
 
-class _TagList(QtWidgets.QListWidget):
+class _TagList(CompletionList):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setFocusPolicy(QtCore.Qt.NoFocus)
@@ -79,26 +79,52 @@ class _SuggestionColumn(QtWidgets.QWidget):
         self.status = QtWidgets.QLabel()
         self.status.setObjectName('naiSuggestionStatus')
         heading.addWidget(self.status)
+        if source == 'local':
+            self.pager = QtWidgets.QWidget(self)
+            pager = QtWidgets.QHBoxLayout(self.pager)
+            pager.setContentsMargins(0, 0, 0, 0)
+            pager.setSpacing(3)
+            self.page_label = QtWidgets.QLabel()
+            self.page_label.setObjectName('naiSuggestionStatus')
+            self.page_label.setAlignment(QtCore.Qt.AlignCenter)
+            self.previous = self._page_button(popup, -1, '‹', '上一页', 'PgUp')
+            self.next_page = self._page_button(popup, 1, '›', '下一页', 'PgDn')
+            pager.addWidget(self.previous)
+            pager.addWidget(self.page_label)
+            pager.addWidget(self.next_page)
+            self.pager.hide()
+            heading.addWidget(self.pager)
         layout.addLayout(heading)
         self.tags = _TagList(self)
         self.tags.setAccessibleName(self.title.text())
         self.tags.setItemDelegate(_TagDelegate(popup))
         self.tags.itemPressed.connect(lambda _: popup._activate(source))
-        self.tags.itemClicked.connect(lambda item: popup._clicked(source, item))
+        self.tags.tagChosen.connect(popup.tagChosen)
         layout.addWidget(self.tags, 1)
+
+    def _page_button(self, popup, delta, symbol, label, shortcut):
+        button = QtWidgets.QToolButton(self)
+        button.setObjectName('naiTagPage')
+        button.setText(symbol)
+        button.setToolTip(f'本地候选{label}（{shortcut}）')
+        button.setAccessibleName('本地候选' + label)
+        button.setFocusPolicy(QtCore.Qt.NoFocus)
+        button.setFixedSize(24, 21)
+        button.clicked.connect(lambda: popup.localPageRequested.emit(delta))
+        return button
 
 
 class TagSuggestionsPopup(QtWidgets.QFrame):
     dismissed = QtCore.pyqtSignal()
-    itemClicked = QtCore.pyqtSignal(object)
+    tagChosen = QtCore.pyqtSignal(str)
+    localPageRequested = QtCore.pyqtSignal(int)
     # Kept as an optional compatibility hook; sources are always shown together.
     sourceChanged = QtCore.pyqtSignal(str)
     MAX_HEIGHT = 340
     MAX_ITEMS = 10
 
     def __init__(self, parent):
-        super().__init__(parent, QtCore.Qt.ToolTip | QtCore.Qt.FramelessWindowHint |
-                         QtCore.Qt.WindowStaysOnTopHint)
+        super().__init__(parent, COMPLETION_FLAGS)
         self.setAttribute(QtCore.Qt.WA_ShowWithoutActivating)
         self.setFocusPolicy(QtCore.Qt.NoFocus)
         self.setObjectName('novelaiTagSuggestions')
@@ -111,6 +137,9 @@ class TagSuggestionsPopup(QtWidgets.QFrame):
         self._data = {'local': [], 'online': []}
         self._states = {'local': 'ready', 'online': 'idle'}
         self._pending_scroll = {}
+        self._local_page = 0
+        self._local_pages = 0
+        self._paged_height = None
         self._layout = QtWidgets.QVBoxLayout(self)
         self._layout.setContentsMargins(8, 6, 8, 6)
         self._layout.setSpacing(5)
@@ -161,20 +190,33 @@ class TagSuggestionsPopup(QtWidgets.QFrame):
             self._refresh_footer()
             self._refresh_active_heading()
 
-    @staticmethod
-    def _clean_tags(values):
-        return [tag for tag in values if isinstance(tag, str) and tag.strip()][:10]
+    def _clean_tags(self, values):
+        return [tag for tag in values if isinstance(tag, str) and tag.strip()][:self.MAX_ITEMS]
 
-    def set_suggestions(self, local, online, prefix, mode, online_state='idle', local_state='ready'):
+    def set_suggestions(self, local, online, prefix, mode, online_state='idle', local_state='ready',
+                        *, local_page=0, local_pages=0):
         self.apply_theme(mode)
         same_prefix = self.prefix == prefix
+        if not same_prefix or local_pages != self._local_pages or not self.isVisible():
+            self._paged_height = None
         self.prefix = prefix
+        page_changed = local_page != self._local_page
+        self._local_page, self._local_pages = local_page, local_pages
+        column = self.columns['local']
+        column.pager.setVisible(local_pages > 1)
+        column.page_label.setText(f'{local_page + 1} / {local_pages}')
+        metrics = column.page_label.fontMetrics()
+        digits = len(str(local_pages))
+        column.page_label.setFixedWidth(metrics.horizontalAdvance('8' * digits + ' / ' + '8' * digits) + 4)
+        column.previous.setEnabled(local_page > 0)
+        column.next_page.setEnabled(local_page + 1 < local_pages)
         for source, values, state in (('local', local, local_state), ('online', online, online_state)):
             tags = self.columns[source].tags
             values = self._clean_tags(values)
-            previous = tags.currentItem().text() if same_prefix and tags.currentItem() else None
-            scroll = self._pending_scroll.get(source, tags.verticalScrollBar().value()) if same_prefix else 0
-            unchanged = same_prefix and self._data[source] == values
+            preserve = same_prefix and not (source == 'local' and page_changed)
+            previous = tags.currentItem().text() if preserve and tags.currentItem() else None
+            scroll = self._pending_scroll.get(source, tags.verticalScrollBar().value()) if preserve else 0
+            unchanged = preserve and self._data[source] == values
             self._data[source] = values
             self._states[source] = state
             if not unchanged:
@@ -187,6 +229,13 @@ class TagSuggestionsPopup(QtWidgets.QFrame):
                     tags.setCurrentRow(values.index(previous) if previous in values else 0 if values else -1)
                     tags.verticalScrollBar().setValue(scroll)
             self._set_column_state(source, state)
+        # After a click in the online column, the next query may have local
+        # results only. Keep keyboard confirmation on a populated column.
+        if self.active_source and not self._data[self.active_source]:
+            for source in self._sources:
+                if self._data[source]:
+                    self._activate(source)
+                    break
         self._refresh_footer()
         self._refresh_active_heading()
 
@@ -213,7 +262,7 @@ class TagSuggestionsPopup(QtWidgets.QFrame):
             'building': '正在加载本地词库…',
             'missing_key': '请在 NovelAI 连接设置中添加 API Key。',
             'unavailable': '暂时无法查询本地词库。' if source == 'local' else '在线建议暂不可用，可继续输入。',
-            'idle': '输入至少两个字符以查询在线候选。',
+            'idle': '等待查询在线候选…',
             'empty': '暂无匹配标签，可继续输入。',
             'ready': '暂无本地匹配标签。', 'local': '暂无本地匹配标签。',
             'online': '暂无在线匹配标签。',
@@ -231,8 +280,12 @@ class TagSuggestionsPopup(QtWidgets.QFrame):
             column.tags.viewport().update()
 
     def _refresh_footer(self):
-        hint = ('↑↓ 选择 · Alt＋←→ 切换列 · Tab / Enter 填入'
-                if len(self._sources) == 2 else '↑↓ 选择 · Tab / Enter 填入')
+        hints = ['↑↓ 选择', 'Tab / Enter 填入']
+        if 'local' in self._sources and self._local_pages > 1:
+            hints.insert(1, 'PgUp / PgDn 翻页')
+        if len(self._sources) == 2:
+            hints.append('Alt＋←→ 切换列')
+        hint = ' · '.join(hints)
         self.footer.setToolTip(hint + ' · Esc 关闭')
         self.footer.setText(self.footer.fontMetrics().elidedText(
             hint, QtCore.Qt.ElideRight, max(0, self.width() - 16)))
@@ -243,9 +296,8 @@ class TagSuggestionsPopup(QtWidgets.QFrame):
             self._refresh_active_heading()
             self.sourceChanged.emit(source)
 
-    def _clicked(self, source, item):
-        self._activate(source)
-        self.itemClicked.emit(item)
+    def has_pending_click(self):
+        return any(column.tags.has_pending_click() for column in self.columns.values())
 
     def switch_source(self, direction):
         if not self._sources:
@@ -303,6 +355,12 @@ class TagSuggestionsPopup(QtWidgets.QFrame):
         # All lists share the height but keep independent scrollbars; a screen
         # clamp by the caller can reduce it further without hiding any controls.
         needed = min(self.MAX_HEIGHT, desired_body + 91)
+        if self._local_pages > 1 and 'local' in self._sources:
+            # A shorter last page must not move the buttons out from under
+            # the pointer when the popup is anchored above the editor.
+            if self._paged_height is None or self._paged_height[0] != width:
+                self._paged_height = (width, needed)
+            needed = self._paged_height[1]
         self.setFixedHeight(needed)
         self._layout.activate()
         for source, value in saved_scroll.items():
@@ -325,6 +383,9 @@ class TagSuggestionsPopup(QtWidgets.QFrame):
             #novelaiTagSuggestions QListWidget {{background:transparent;border:none;outline:none;padding:0;}}
             #novelaiTagSuggestions QToolButton {{background:transparent;color:{p['muted']};border:none;padding:0;font-size:16px;}}
             #novelaiTagSuggestions QToolButton:hover {{background:{p['hover']};color:{p['text']};}}
+            #novelaiTagSuggestions QToolButton#naiTagPage {{border-radius:4px;background:{p['input']};color:{p['text']};}}
+            #novelaiTagSuggestions QToolButton#naiTagPage:hover {{background:{p['accent_soft']};color:{p['accent']};}}
+            #novelaiTagSuggestions QToolButton#naiTagPage:disabled {{background:transparent;color:{p['border']};}}
             #novelaiTagSuggestions QScrollBar:vertical {{width:6px;background:transparent;margin:0;}}
             #novelaiTagSuggestions QScrollBar::handle:vertical {{background:{p['border']};border-radius:3px;min-height:16px;}}
             #novelaiTagSuggestions QScrollBar::add-line:vertical,

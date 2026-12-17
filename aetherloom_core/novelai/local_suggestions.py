@@ -5,6 +5,7 @@ from PyQt5 import QtCore, QtWidgets, sip
 
 from .jobs import Job
 from aetherloom_core.tag_search import vocabulary_version
+from .local_tags import search_all
 
 
 class LocalSuggestions(QtCore.QObject):
@@ -57,9 +58,8 @@ class LocalSuggestions(QtCore.QObject):
         if self._valid_editor(request) is None:
             return
         _, key, manager = request
-        from .local_tags import search
         # Only plain Python vocabulary data and a captured query reach the worker.
-        job = self._job = Job(lambda unused: search(manager, key[2], limit=10), self)
+        job = self._job = Job(lambda unused: search_all(manager, key[2]), self)
         self._active_key = key
         job.succeeded.connect(lambda tags: self._loaded(request, tags))
         job.failed.connect(lambda _error: self._failed(request))

@@ -167,14 +167,21 @@ def search(manager, query, limit=10):
     Exact/whole-tag prefixes receive no ranking bonus over more frequent tags.
     Only the current manager/list identity is cached; no manager is kept alive.
     """
-    global _cache
-    if manager is None or not isinstance(query, str) or len(query) > 512:
-        return []
     try:
         limit = min(100, int(limit))
     except (ValueError, TypeError, OverflowError):
         return []
-    if limit <= 0:
+    return _search(manager, query, limit)
+
+
+def search_all(manager, query):
+    """For paged views only. Run off the GUI thread; reuse indexed strings."""
+    return _search(manager, query, _MAX_ROWS)
+
+
+def _search(manager, query, limit):
+    global _cache
+    if limit <= 0 or manager is None or not isinstance(query, str) or len(query) > 512:
         return []
     terms = list(dict.fromkeys(_terms(query)))
     if not terms or len(terms) > 32:

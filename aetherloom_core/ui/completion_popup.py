@@ -7,6 +7,9 @@ from aetherloom_core.rh_ui import palette
 
 
 _WORDS = re.compile(r"[^\W_]+", re.UNICODE)
+COMPLETION_FLAGS = (QtCore.Qt.ToolTip | QtCore.Qt.FramelessWindowHint |
+                    QtCore.Qt.WindowStaysOnTopHint | QtCore.Qt.WindowDoesNotAcceptFocus |
+                    QtCore.Qt.BypassGraphicsProxyWidget)
 
 
 def contains_event_receiver(widget, receiver):
@@ -91,7 +94,61 @@ class _TagDelegate(QtWidgets.QStyledItemDelegate):
         painter.restore()
 
 
-class AutocompletePopup(QtWidgets.QListWidget):
+class CompletionList(QtWidgets.QListWidget):
+    """Keep a click tied to the text and screen area visible on press."""
+    tagChosen = QtCore.pyqtSignal(str)
+    _pressed_tag = None
+
+    def has_pending_click(self):
+        return self._pressed_tag is not None
+
+    def viewportEvent(self, event):
+        if event.type() in (QtCore.QEvent.UngrabMouse, QtCore.QEvent.Wheel):
+            self._pressed_tag = None
+        return super().viewportEvent(event)
+
+    def mousePressEvent(self, event):
+        self._pressed_tag = None
+        if event.button() == QtCore.Qt.LeftButton:
+            item = self.itemAt(event.pos())
+            if item is not None:
+                # Rebuilding a list invalidates QListWidgetItem and Qt's
+                # pressed index. Never hold either across the event loop.
+                rect = self.visualItemRect(item).intersected(self.viewport().rect())
+                rect.moveTopLeft(self.viewport().mapToGlobal(rect.topLeft()))
+                self._pressed_tag = (item.text(), rect, event.globalPos())
+                self.setCurrentItem(item)
+                self.itemPressed.emit(item)
+                event.accept()
+                return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if self.has_pending_click() and event.buttons() & QtCore.Qt.LeftButton:
+            event.accept()
+            return
+        self._pressed_tag = None
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if event.button() != QtCore.Qt.LeftButton or not self.has_pending_click():
+            super().mouseReleaseEvent(event)
+            return
+        text, rect, origin = self._pressed_tag
+        self._pressed_tag = None
+        event.accept()
+        # Small edge jitter is common on touchpads. A deliberate drag away
+        # must still cancel, even if another tag is now under the pointer.
+        if (rect.contains(event.globalPos()) or
+                (event.globalPos() - origin).manhattanLength() <= 3):
+            self.tagChosen.emit(text)
+
+    def hideEvent(self, event):
+        self._pressed_tag = None
+        super().hideEvent(event)
+
+
+class AutocompletePopup(CompletionList):
     """QListWidget-compatible tag chips; only explicit dismissal emits a signal.
 
     Owners can call ``hide()`` while updating a query without suppressing later
@@ -103,8 +160,7 @@ class AutocompletePopup(QtWidgets.QListWidget):
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setWindowFlags(QtCore.Qt.ToolTip | QtCore.Qt.FramelessWindowHint |
-                            QtCore.Qt.WindowStaysOnTopHint)
+        self.setWindowFlags(COMPLETION_FLAGS)
         self.setAttribute(QtCore.Qt.WA_ShowWithoutActivating)
         self.setFocusPolicy(QtCore.Qt.NoFocus)
         self.setObjectName('AutocompletePopup')

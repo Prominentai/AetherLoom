@@ -21,6 +21,7 @@ class CompletionTextEdit(QtWidgets.QTextEdit):
         self._popup_cursor_position = None
         self._popup_context = None
         self._manual_selection_context = None
+        self._edited_tag_context = None
         self._ime_composing = False
         self._completion_editing = False
         self._completion_revision = 0
@@ -29,8 +30,8 @@ class CompletionTextEdit(QtWidgets.QTextEdit):
         self._completion_timer.setSingleShot(True)
         self._completion_timer.timeout.connect(self._request_completion)
         self._popup.dismissed.connect(self._hide_popup)
-        self._popup.itemClicked.connect(self._on_item_clicked)
-        self.textChanged.connect(self._on_text_changed)
+        self._popup.tagChosen.connect(self._on_tag_chosen)
+        self.textChanged.connect(self._completion_text_changed)
         self.cursorPositionChanged.connect(self._on_cursor_position_changed)
         self.selectionChanged.connect(self._on_cursor_position_changed)
         self.verticalScrollBar().valueChanged.connect(self._hide_popup)
@@ -115,6 +116,14 @@ class CompletionTextEdit(QtWidgets.QTextEdit):
         return super().event(event)
 
     def inputMethodEvent(self, event):
+        # Some input methods send an empty notification on mouse focus
+        # changes. Only a real edit or composition should cancel a click.
+        if (self._popup.has_pending_click() and not self._ime_composing
+                and not event.preeditString() and not event.commitString()
+                and not event.replacementLength() and not event.attributes()):
+            # QTextEdit can advance the document revision even with no text.
+            event.accept()
+            return
         self._ime_composing = bool(event.preeditString())
         self._cancel_suggestions()
         self._completion_editing = True
@@ -122,8 +131,8 @@ class CompletionTextEdit(QtWidgets.QTextEdit):
             super().inputMethodEvent(event)
         finally:
             self._completion_editing = False
-        if not self._ime_composing:
-            self._on_text_changed()
+        if not self._ime_composing and (event.commitString() or event.replacementLength()):
+            self._completion_text_changed()
 
     def setDocument(self, document):
         if hasattr(self, '_popup'):
@@ -199,8 +208,9 @@ class CompletionTextEdit(QtWidgets.QTextEdit):
                     return TokenSpan(start, start + len(selected), selected.strip())
             return None
         cur.movePosition(QtGui.QTextCursor.Start, QtGui.QTextCursor.KeepAnchor)
+        context = self._completion_context()
         return completion_token(self.toPlainText(), len(cur.selectedText()), syntax=self.prompt_weight_syntax,
-                                include_terminated=self._manual_selection_context == self._completion_context())
+                                include_terminated=context in (self._manual_selection_context, self._edited_tag_context))
 
     def _completion_context(self):
         from PyQt5 import sip
@@ -229,6 +239,7 @@ class CompletionTextEdit(QtWidgets.QTextEdit):
 
     def _cancel_suggestions(self):
         self._manual_selection_context = None
+        self._edited_tag_context = None
         self._hide_popup()
 
     def eventFilter(self, receiver, event):
@@ -262,7 +273,10 @@ class CompletionTextEdit(QtWidgets.QTextEdit):
     def _on_cursor_position_changed(self):
         if self._ime_composing or self._completion_editing:
             return
-        if self._manual_selection_context != self._completion_context():
+        context = self._completion_context()
+        if self._edited_tag_context != context:
+            self._edited_tag_context = None
+        if self._manual_selection_context != context:
             self._manual_selection_context = None
         cur = self.textCursor()
         if cur.hasSelection() or cur.position() != self._popup_cursor_position:
@@ -272,7 +286,24 @@ class CompletionTextEdit(QtWidgets.QTextEdit):
 
     def _hide_popup_if_unfocused(self):
         if not self.hasFocus():
+            if (self._popup.isVisible() and self._popup.has_pending_click()
+                    and QtWidgets.QApplication.mouseButtons() & QtCore.Qt.LeftButton
+                    and QtWidgets.QApplication.focusWidget() is None):
+                self._focus_out_timer.start()
+                return
             self._hide_popup()
+
+    def _completion_text_changed(self):
+        # A comma to the right may predate this edit. Allow a lookup there
+        # only while this edit's exact caret and document revision are current.
+        if self._popup.has_pending_click() and not self._popup_context_valid():
+            self._hide_popup()
+        self._edited_tag_context = None
+        if (self.hasFocus() and self.isEnabled() and not self.isReadOnly()
+                and not self._ime_composing and not self._completion_editing
+                and not self.textCursor().hasSelection()):
+            self._edited_tag_context = self._completion_context()
+        self._on_text_changed()
 
     def _on_text_changed(self):
         self._queue_completion()
@@ -359,14 +390,16 @@ class CompletionTextEdit(QtWidgets.QTextEdit):
             owner = owner.parentWidget()
         return self.viewport().mapToGlobal(point)
 
-    def _on_item_clicked(self, item):
-        try:
-            if item is None or not self._popup_context_valid():
-                self._cancel_suggestions()
+    def _on_tag_chosen(self, text):
+        if (not self._popup.isVisible() or not self._popup_context_valid()
+                or (not self.hasFocus() and QtWidgets.QApplication.focusWidget() is not None)):
+            self._cancel_suggestions()
+            return
+        if not self.hasFocus():
+            self.setFocus(QtCore.Qt.MouseFocusReason)
+            if not self._popup_context_valid():
                 return
-            self._insert_completion(item.text())
-        except Exception:
-            pass
+        self._insert_completion(text)
 
     def _insert_completion(self, completion):
         if not isinstance(completion, str) or not completion.strip():
@@ -458,6 +491,7 @@ class CompletionTextEdit(QtWidgets.QTextEdit):
 
     def focusOutEvent(self, event):
         self._manual_selection_context = None
+        self._edited_tag_context = None
         QtWidgets.QApplication.instance().removeEventFilter(self)
         self._focus_out_timer.start()
         super().focusOutEvent(event)
@@ -469,7 +503,7 @@ class CompletionTextEdit(QtWidgets.QTextEdit):
         QtWidgets.QApplication.instance().installEventFilter(self)
         self._focus_out_timer.stop()
         super().focusInEvent(event)
-        if self.uses_local_completion_service:
+        if self.uses_local_completion_service and not (self._popup.isVisible() and self._popup_context_valid()):
             self._queue_completion()
 
     def hideEvent(self, event):

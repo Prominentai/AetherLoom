@@ -72,7 +72,7 @@ class TagSuggestions(QtCore.QObject):
         if not keys:
             self._set_state(request, 'missing_key')
             return  # Local completion remains available without a connection.
-        if not 2 <= len(prefix.strip()) <= 200:
+        if not 1 <= len(prefix.strip()) <= 200:
             self._set_state(request, 'local')
             return
         self._pending = request
